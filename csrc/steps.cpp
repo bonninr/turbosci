@@ -9,6 +9,10 @@
 #include "image_loops.h"
 #include "pool.h"
 
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#endif
+
 namespace turbosci {
 namespace {
 
@@ -127,11 +131,139 @@ bool one_sided(py::array& x, int axis, i64 twice, i64 none) {
   return true;
 }
 
+// A matrix of numbers of a kind whose rows lie next to each other.
+bool plain_rows(const py::array& x, char kind) {
+  const char order = x.dtype().byteorder();
+  return x.ndim() == 2 && x.dtype().kind() == kind && order != '>' && order != '!' && x.strides(1) == x.itemsize() && x.strides(0) % x.itemsize() == 0 &&
+         (x.flags() & py::detail::npy_api::NPY_ARRAY_ALIGNED_);
+}
+
+// ---- Products --------------------------------------------------------------
+
+// a *= b for complex numbers, n of them. numpy rounds the products once or
+// twice, as the processor allows; the caller finds out which.
+template <class T>
+void product_plain(T* a, const T* b, i64 n) {
+  for (i64 i = 0; i < 2 * n; i += 2) {
+    const T re = a[i], im = a[i + 1];
+    a[i] = re * b[i] - im * b[i + 1];
+    a[i + 1] = re * b[i + 1] + im * b[i];
+  }
+}
+
+#if defined(__x86_64__) && defined(__GNUC__)
+#define TURBOSCI_FUSED 1
+__attribute__((target("avx2,fma"))) void product_fused(double* a, const double* b, i64 n) {
+  i64 i = 0;
+  for (; i + 2 <= n; i += 2) {
+    const __m256d x = _mm256_loadu_pd(a + 2 * i), y = _mm256_loadu_pd(b + 2 * i);
+    const __m256d im = _mm256_mul_pd(_mm256_permute_pd(x, 15), _mm256_permute_pd(y, 5));
+    _mm256_storeu_pd(a + 2 * i, _mm256_fmaddsub_pd(_mm256_movedup_pd(x), y, im));
+  }
+  if (i < n) {
+    const __m128d x = _mm_loadu_pd(a + 2 * i), y = _mm_loadu_pd(b + 2 * i);
+    const __m128d im = _mm_mul_pd(_mm_permute_pd(x, 3), _mm_permute_pd(y, 1));
+    _mm_storeu_pd(a + 2 * i, _mm_fmaddsub_pd(_mm_movedup_pd(x), y, im));
+  }
+}
+__attribute__((target("avx2,fma"))) void product_fused(float* a, const float* b, i64 n) {
+  i64 i = 0;
+  for (; i + 4 <= n; i += 4) {
+    const __m256 x = _mm256_loadu_ps(a + 2 * i), y = _mm256_loadu_ps(b + 2 * i);
+    const __m256 im = _mm256_mul_ps(_mm256_movehdup_ps(x), _mm256_permute_ps(y, 0xb1));
+    _mm256_storeu_ps(a + 2 * i, _mm256_fmaddsub_ps(_mm256_moveldup_ps(x), y, im));
+  }
+  if (i < n) {
+    float held[2][8] = {};
+    std::copy(a + 2 * i, a + 2 * n, held[0]);
+    std::copy(b + 2 * i, b + 2 * n, held[1]);
+    product_fused(held[0], held[1], 4);
+    std::copy_n(held[0], 2 * (n - i), a + 2 * i);
+  }
+}
+#endif
+
+template <class T>
+void products(T* a, i64 a_step, const T* b, i64 b_step, i64 rows, i64 n, bool fused) {
+  constexpr i64 kPiece = 1 << 12;
+  const i64 across = (n + kPiece - 1) / kPiece;
+  ranges(rows * across, parts(rows * across, 2 * rows * n), [&](i64 lo, i64 hi) {
+    for (i64 p = lo; p < hi; ++p) {
+      const i64 r = p / across, first = p % across * kPiece, count = std::min(kPiece, n - first);
+      T* x = a + r * a_step + 2 * first;
+      const T* y = b + r * b_step + 2 * first;
+#ifdef TURBOSCI_FUSED
+      if (fused) {
+        product_fused(x, y, count);
+        continue;
+      }
+#endif
+      product_plain(x, y, count);
+    }
+  });
+  (void)fused;
+}
+
+// a *= b for complex matrices whose rows lie next to each other.
+bool product(py::array& a, const py::array& b, bool fused) {
+  if (a.ndim() != 2 || b.ndim() != 2 || a.shape(0) != b.shape(0) || a.shape(1) != b.shape(1) || !a.writeable()) return false;
+  const i64 item = a.itemsize();
+  if ((item != 8 && item != 16) || !plain_rows(a, 'c') || !plain_rows(b, 'c') || b.itemsize() != item) return false;
+#ifdef TURBOSCI_FUSED
+  __builtin_cpu_init();
+  if (fused && !(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))) return false;
+#else
+  if (fused) return false;
+#endif
+  void* x = a.mutable_data();
+  const void* y = b.data();
+  const i64 rows = a.shape(0), n = a.shape(1), half = item / 2, xs = a.strides(0) / half, ys = b.strides(0) / half;
+  py::gil_scoped_release nogil;
+  if (item == 16) products(static_cast<double*>(x), xs, static_cast<const double*>(y), ys, rows, n, fused);
+  else products(static_cast<float*>(x), xs, static_cast<const float*>(y), ys, rows, n, fused);
+  return true;
+}
+
+template <class T>
+void scaled_as(T* out, i64 out_step, const T* x, i64 step, i64 rows, i64 n, T factor, bool past) {
+  constexpr i64 kPiece = 1 << 12;
+  const i64 across = (n + kPiece - 1) / kPiece;
+  ranges(rows * across, parts(rows * across, rows * n), [&](i64 lo, i64 hi) {
+    alignas(64) T held[kPiece];
+    for (i64 p = lo; p < hi; ++p) {
+      const i64 r = p / across, first = p % across * kPiece, count = std::min(kPiece, n - first);
+      const T* from = x + r * step + first;
+      T* to = out + r * out_step + first;
+      T* made = past ? held : to;
+      for (i64 i = 0; i < count; ++i) made[i] = from[i] * factor;
+      if (past) put_past(held, count, to);
+    }
+  });
+}
+
+// out = x * factor for the first numbers of the first rows of x; out is part of
+// an array of `total` bytes.
+bool scaled(py::array& out, const py::array& x, double factor, i64 total) {
+  if (out.ndim() != 2 || x.ndim() != 2 || out.shape(0) > x.shape(0) || out.shape(1) > x.shape(1) || !out.writeable()) return false;
+  const i64 item = out.itemsize();
+  if ((item != 4 && item != 8) || !plain_rows(out, 'f') || !plain_rows(x, 'f') || x.itemsize() != item) return false;
+  void* to = out.mutable_data();
+  const void* from = x.data();
+  const bool past = goes_past(total);
+  const i64 rows = out.shape(0), n = out.shape(1), ts = out.strides(0) / item, xs = x.strides(0) / item;
+  py::gil_scoped_release nogil;
+  if (item == 8) scaled_as(static_cast<double*>(to), ts, static_cast<const double*>(from), xs, rows, n, factor, past);
+  else scaled_as(static_cast<float*>(to), ts, static_cast<const float*>(from), xs, rows, n, static_cast<float>(factor), past);
+  return true;
+}
+
 }  // namespace
 
 void add_steps(py::module_& m) {
   m.def("fill", &fill, py::arg("out").noconvert(), py::arg("x").noconvert());
   m.def("one_sided", &one_sided, py::arg("x").noconvert(), py::arg("axis"), py::arg("twice"), py::arg("none"));
+  m.def("product", &product, py::arg("a").noconvert(), py::arg("b").noconvert(), py::arg("fused"));
+  m.def("scaled", &scaled, py::arg("out").noconvert(), py::arg("x").noconvert(), py::arg("factor"), py::arg("total"));
 }
 
 }  // namespace turbosci

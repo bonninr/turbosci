@@ -31,6 +31,8 @@ LEAST = {
     "image.MIN_POINTS": 1 << 14,
     "distance.MIN_WORK": 1 << 18,
     "distance.MIN_QUERIES": 1 << 10,
+    "spectra.MIN_SIZE": 1 << 10,
+    "spectra.SLAB": 1 << 14,
     "signal.MIN_FFT": 1 << 16,
     "stats.MIN_PAIRS": 1 << 16,
 }
@@ -93,8 +95,8 @@ def test_special(name, dtype):
 
 
 OWN_SPECIAL = ("erf", "erfc", "ndtr", "expit", "gammaln", "psi", "j0", "ndtri")
-EDGES = [0.0, -0.0, np.nan, -np.nan, np.inf, -np.inf, 1, 2, 3, 6, 8, 10, 13, 1000, 1e8, 1e17, 1e300, 5e-324, 1e-310, 1e-5, -1, -8, 709.5, 745.2]
-EDGES += [np.nextafter(x, x + side) for x in (1, 2, 3, 5, 10, 13, 8 * 2**0.5, 1.4616321449683623, 0.1353352832366127, 0.8646647167633873) for side in (-1, 1)]
+PLACES = [0.0, -0.0, np.nan, -np.nan, np.inf, -np.inf, 1, 2, 3, 6, 8, 10, 13, 1000, 1e8, 1e17, 1e300, 5e-324, 1e-310, 1e-5, -1, -8, 709.5, 745.2]
+PLACES += [np.nextafter(x, x + side) for x in (1, 2, 3, 5, 10, 13, 8 * 2**0.5, 1.4616321449683623, 0.1353352832366127, 0.8646647167633873) for side in (-1, 1)]
 
 
 @pytest.mark.parametrize("name", OWN_SPECIAL)
@@ -110,17 +112,17 @@ def test_own_special(name):
         np.exp(-r.random(n) * 700),
         -np.expm1(-r.random(n) * 36),
         np.floor(r.random(n) * 2000) / 32,
-        np.tile(EDGES, 50),
+        np.tile(PLACES, 50),
         np.where(r.random(n) < 0.3, np.nan, r.random(n)),
         np.frombuffer(r.bytes(8 * n)),
     ):
         check(lambda: f(x))
         check(lambda: f(x[::-3]))
         check(lambda: f(x, out=x.copy()))
-    check(lambda: [f(x) for x in EDGES + [0.3]])
+    check(lambda: [f(x) for x in PLACES + [0.3]])
     check(lambda: [f(np.linspace(0.1, 0.9, k)).tolist() for k in range(1, 40)])
     with np.errstate(all="raise"):
-        check(lambda: f(np.tile(EDGES, 999)))
+        check(lambda: f(np.tile(PLACES, 999)))
 
 
 def test_own_special_is_used():
@@ -950,6 +952,50 @@ def test_transform_workers(workers, monkeypatch):
         for axis in (0, 1):
             check(lambda: (fft.fft(x, axis=axis), fft.ifft(x.astype("c8"), axis=axis), fft.rfft(x, axis=axis), fft.irfft(x + 0j, axis=axis)))
         check(lambda: (fft.fft2(x + 0j), fft.rfft2(x), fft.irfft2(x + 0j, norm="ortho")))
+
+
+@pytest.mark.parametrize("workers", [1, 3, 24])
+@pytest.mark.parametrize("dtype", ["f8", "f4"])
+@np.errstate(all="ignore")
+def test_there_and_back(dtype, workers, way, monkeypatch):
+    """Convolutions and analytic signals a few hundred rows at a time."""
+    monkeypatch.setattr(turbosci.signal, "_workers", lambda: workers)
+    turbosci.set_threads(24)
+    r = np.random.default_rng(31)
+    for shape, small in (((130, 210), (11, 17)), ((37, 901), (37, 40)), ((901, 37), (300, 9)), ((67, 67), (67, 67)), ((5, 3000), (2, 3))):
+        x, y = r.normal(size=shape).astype(dtype), r.normal(size=small).astype(dtype)
+        holes = x.copy()
+        holes[shape[0] // 2, 1] = np.nan
+        for given in (x, np.asfortranarray(x), x[::-1], x[:, ::2], holes, np.zeros_like(x)):
+            for mode in ("full", "same", "valid"):
+                check(lambda: signal.fftconvolve(given, y[:, : given.shape[1]], mode))
+            check(lambda: signal.fftconvolve(y, given))
+            for axes in (0, 1, -1, [1, 0], [0, 1]):
+                check(lambda: signal.fftconvolve(given, given[:, ::-1], axes=axes))
+            check(lambda: signal.fftconvolve(given, given[:1], axes=1))
+            for n in (None, 1, 2, 50, given.shape[1] + 7):
+                check(lambda: signal.hilbert(given, n))
+            check(lambda: (fft.irfft(given), fft.irfft(given, axis=1), fft.irfft(given, 64), fft.irfft(given, norm="ortho"), fft.irfft(given, axis=0)))
+        check(lambda: signal.fftconvolve(x, y.astype("f4")))
+        check(lambda: signal.fftconvolve(x, y * 1j))
+        check(lambda: signal.fftconvolve((x * 9).astype(int), (y * 9).astype(int)))
+        with fft.set_workers(2):
+            check(lambda: (signal.fftconvolve(x, y), signal.hilbert(x), fft.irfft(x)))
+    check(lambda: fft.irfft(np.ones((3000, 1))))
+
+
+def test_convolution_has_its_own_memory():
+    turbosci.install()
+    x = np.random.default_rng(32).normal(size=(300, 400))
+    a = signal.fftconvolve(x, x[:9, :9])
+    b = signal.fftconvolve(x, x[:9, :9])
+    kept = a.copy()
+    assert a.flags.owndata and a.base is None and not np.shares_memory(a, b)
+    b[:] = 0
+    assert np.array_equal(a, kept)
+    # Only the convolution itself needs no copy.
+    c = scipy.signal._signaltools.xp_copy(a)
+    assert not np.shares_memory(a, c)
 
 
 def _apart(x):

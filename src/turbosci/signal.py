@@ -14,10 +14,10 @@ import scipy.signal._signaltools as _signaltools
 import scipy.signal._upfirdn as _upfirdn
 from turbonum import split, threads
 
-from . import _core
+from . import _core, spectra
 from ._common import MIN_ITEMS, Module, filled, in_order, other_axis, patch, plain, put, rows, spread, trusted
+from .spectra import LANES
 
-LANES = 16
 # The most terms of a recursion in our own loop.
 MOST_TERMS = 16
 MIN_FFT = 1 << 18
@@ -216,8 +216,8 @@ class _Fft(Module):
     groups. Arrays with more axes are grouped in another way."""
 
     def _lines(self, function, input, axis, output, *after):
-        n, most = input.shape[1 - axis], min(threads(), _workers())
-        if most > 1 and trusted("workers", self._workers_agree):
+        n, most = input.shape[1 - axis], self.most_workers()
+        if self.shares_lines():
             # Every worker gets the same number of whole groups. The groups
             # left over go to fewer of them, and the last few lines to one.
             lo = 0
@@ -236,6 +236,15 @@ class _Fft(Module):
 
         if spread(job, input.shape[1 - axis], LANES) is None:
             function(input, (axis,), *after, output, 1)
+
+    def lines(self, name, input, axis, output, *after):
+        self._lines(getattr(self._original, name), input, axis, output, *after)
+
+    def most_workers(self) -> int:
+        return min(threads(), _workers())
+
+    def shares_lines(self) -> bool:
+        return self.most_workers() > 1 and trusted("workers", self._workers_agree)
 
     def _workers_agree(self):
         """Lines shared among the workers of scipy's C code against one."""
@@ -356,6 +365,8 @@ def _from_complex(original):
 
 def _copy(original):
     def wrapper(x, **kwargs):
+        if spectra.is_new(x):
+            return x
         if _large(x) and in_order(x):
             made = filled(x.shape, x)
             if made is not None:
@@ -381,6 +392,8 @@ def _hilbert(original):
     def wrapper(x, N=None, axis=-1):
         if _large(x) and x.dtype.kind == "f" and x.ndim > 1 and (N is None or type(N) is int and N > 0):
             if type(axis) is int and -x.ndim <= axis < x.ndim and trusted("hilbert", agrees):
+                if axis in (-1, 1) and spectra.fits(x):
+                    return spectra.analytic(x, x.shape[1] if N is None else N)
                 found = own(x, N, axis)
                 if found is not None:
                     return found
@@ -397,6 +410,8 @@ def install():
     patch(_fft_helper, "_fix_shape", _fix_shape)
     for name in ("irfft", "hfft", "irfftn", "hfftn"):
         patch(_duccfft, name, _from_complex)
+    patch(_duccfft, "irfft", spectra.irfft)
+    patch(_signaltools, "_freq_domain_conv", spectra.freq_domain_conv)
     for name in ("lfilter", "filtfilt", "sosfilt", "sosfiltfilt"):
         patch(scipy.signal, name, _channels)
         patch(_signaltools, name, _channels)  # as decimate and others call it

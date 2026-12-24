@@ -7,6 +7,7 @@ import scipy.special
 import scipy.special._ufuncs as _ufuncs
 from turbonum import parallelize, restore
 
+from . import _core
 from ._common import patch, put, undo
 
 SPECIAL = {
@@ -30,11 +31,14 @@ class _Special:
 
     def start(self):
         for name, grain in SPECIAL.items():
-            parallelize(getattr(scipy.special, name), grain)
+            ufunc = getattr(scipy.special, name)
+            _core.special_start(ufunc)
+            parallelize(ufunc, grain)
 
     def stop(self):
         for name in SPECIAL:
             restore(getattr(scipy.special, name))
+            _core.special_stop(getattr(scipy.special, name))
 
     def watch(self, original):
         def seterr(**kwargs):

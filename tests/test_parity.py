@@ -92,6 +92,49 @@ def test_special(name, dtype):
     check(lambda: f(*args))
 
 
+OWN_SPECIAL = ("erf", "erfc", "ndtr", "expit", "gammaln", "psi", "j0", "ndtri")
+EDGES = [0.0, -0.0, np.nan, -np.nan, np.inf, -np.inf, 1, 2, 3, 6, 8, 10, 13, 1000, 1e8, 1e17, 1e300, 5e-324, 1e-310, 1e-5, -1, -8, 709.5, 745.2]
+EDGES += [np.nextafter(x, x + side) for x in (1, 2, 3, 5, 10, 13, 8 * 2**0.5, 1.4616321449683623, 0.1353352832366127, 0.8646647167633873) for side in (-1, 1)]
+
+
+@pytest.mark.parametrize("name", OWN_SPECIAL)
+def test_own_special(name):
+    f = getattr(special, name)
+    r = np.random.default_rng(30)
+    n = 60_000
+    for x in (
+        r.normal(size=n),
+        r.random(n) * 20,
+        r.random(n) * 1500,
+        np.exp(r.normal(size=n) * 12),
+        np.exp(-r.random(n) * 700),
+        -np.expm1(-r.random(n) * 36),
+        np.floor(r.random(n) * 2000) / 32,
+        np.tile(EDGES, 50),
+        np.where(r.random(n) < 0.3, np.nan, r.random(n)),
+        np.frombuffer(r.bytes(8 * n)),
+    ):
+        check(lambda: f(x))
+        check(lambda: f(x[::-3]))
+        check(lambda: f(x, out=x.copy()))
+    check(lambda: [f(x) for x in EDGES + [0.3]])
+    check(lambda: [f(np.linspace(0.1, 0.9, k)).tolist() for k in range(1, 40)])
+    with np.errstate(all="raise"):
+        check(lambda: f(np.tile(EDGES, 999)))
+
+
+def test_own_special_is_used():
+    turbosci.uninstall()
+    ready = [turbosci._core.special_start(getattr(special, name)) for name in OWN_SPECIAL]
+    for name in OWN_SPECIAL:
+        turbosci._core.special_stop(getattr(special, name))
+    # All or none: it is the processor and the C library that decide.
+    assert len(set(ready)) == 1
+    assert not turbosci._core.special_start(special.gammainc)
+    with pytest.raises(TypeError):
+        turbosci._core.special_start(len)
+
+
 def _strict(action):
     with special.errstate(all=action):
         return special.gammaln(ONE)

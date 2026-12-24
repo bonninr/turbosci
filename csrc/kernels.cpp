@@ -8,6 +8,7 @@
 #include "lines.h"
 #include "near.h"
 #include "pool.h"
+#include "special.h"
 #include "steps.h"
 
 #include <pybind11/numpy.h>
@@ -492,6 +493,7 @@ PYBIND11_MODULE(_core, m) {
   turbosci::add_lines(m);
   turbosci::add_steps(m);
   turbosci::add_near(m);
+  turbosci::add_special(m);
   m.def("distances", &distances, py::arg("metric"), py::arg("a"), py::arg("b"), py::arg("out").noconvert());
   m.def("linear", &linear, py::arg("values"), py::arg("grid"), py::arg("places"), py::arg("strict"), py::arg("fill"),
         py::arg("out").noconvert());

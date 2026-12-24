@@ -79,7 +79,7 @@ bool fill(py::array& out, const py::array& x) {
       char* made_at = past ? held : target;
       if (here) row.copy(place + first * row.step, here, made_at);
       std::memset(made_at + here * item, 0, static_cast<std::size_t>((count - here) * item));
-      if (past) RowOut<char>(count * item, false).put(held, target);
+      if (past) put_past(held, count * item, target);
     }
   });
   return true;

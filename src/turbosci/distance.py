@@ -9,7 +9,7 @@ import scipy.spatial.distance as _distance
 from turbonum import split, threads
 
 from . import _core
-from ._common import PARTS, patch, plain, share, spread, trusted
+from ._common import patch, plain, trusted
 
 # Metrics that look at one pair of rows at a time and take no parameter that
 # scipy would work out from all rows.
@@ -35,25 +35,26 @@ def _centred(metric, x):
     return x - x.mean(axis=1, keepdims=True) if metric == "correlation" else x
 
 
-def _own(metric, kwargs, made, *arrays):
-    """The job for our own loop, or None: cdist of two arrays, pdist of one."""
+def _own(metric, kwargs, made, *arrays) -> bool:
+    """Our own loop on all cores, if it is one for this: cdist of two arrays,
+    pdist of one."""
     metric = metric.lower()
     if kwargs or metric not in OWN or arrays[0].shape[1] != arrays[-1].shape[1] or not arrays[0].shape[1]:
-        return None
+        return False
     if any(x.dtype.itemsize > 8 for x in arrays) or not trusted(metric, lambda: _agree(metric)):
-        return None
+        return False
     # Which of two NaN a sum passes on, and with it the sign, is up to the compiler.
     if not all(np.isfinite(x).all() for x in arrays):
-        return None
+        return False
     a, b = [*(_centred(metric, x) for x in arrays), None][:2]
-    name = "cosine" if metric == "correlation" else metric
-    return lambda lo, hi: _core.distances(name, a, b, made, lo, hi)
+    _core.distances("cosine" if metric == "correlation" else metric, a, b, made)
+    return True
 
 
 def _agree(metric) -> bool:
     x = np.random.default_rng(0).normal(size=(41, 27))
     a, b, made = _centred(metric, x[:20]), _centred(metric, x[20:]), np.empty((20, 21))
-    _core.distances("cosine" if metric == "correlation" else metric, a, b, made, 0, 20)
+    _core.distances("cosine" if metric == "correlation" else metric, a, b, made)
     return made.tobytes() == _plain_cdist(x[:20], x[20:], metric).tobytes()
 
 
@@ -65,10 +66,7 @@ def _cdist(original):
         if _known(metric, kwargs) and out is None:
             if plain(XA) and plain(XB) and XA.ndim == XB.ndim == 2 and len(XA) * XB.size >= MIN_WORK:
                 made = np.empty((len(XA), len(XB)))
-                own = _own(metric, kwargs, made, XA, XB)
-                if own is not None:
-                    if spread(own, len(XA)) is None:
-                        own(0, len(XA))
+                if _own(metric, kwargs, made, XA, XB):
                     return made
 
                 def job(lo, hi):
@@ -86,16 +84,12 @@ def _pdist(original, cdist):
         if _known(metric, kwargs) and out is None and plain(X) and X.ndim == 2 and len(X) * X.size // 2 >= MIN_WORK:
             X, n = np.ascontiguousarray(X), len(X)
             made = np.empty(n * (n - 1) // 2)
+            if _own(metric, kwargs, made, X):
+                return made
             # Row i has the distances to rows i + 1 ... n - 1.
             start = [i * (2 * n - i - 1) // 2 for i in range(n + 1)]
             parts = len(split.bounds(n))
-            own = _own(metric, kwargs, made, X)
-            parts *= PARTS if own else 1
             cuts = [0, *(bisect(start, len(made) * t // parts) for t in range(1, parts)), n]
-            if own is not None:
-                if share(own, list(zip(cuts, cuts[1:]))) is None:
-                    own(0, n)
-                return made
 
             def job(lo, hi):
                 for a in range(lo, hi, BLOCK):

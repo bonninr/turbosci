@@ -7,21 +7,46 @@ from scipy.interpolate import interp1d
 from turbonum import split, threads
 
 from . import _core
-from ._common import MIN_ITEMS, patch, plain, spread, trusted
+from ._common import MIN_ITEMS, patch, plain, trusted
 
 MIN_QUERIES = 1 << 12
+MIN_LOOKUPS = 1 << 13
 # The most axes of a grid in our own loop.
 MOST_AXES = 6
 
 
+def _straight(self, x_new):
+    """interp1d between points in order with our own loop, or None."""
+    low, high = np.asarray(self._fill_value_below), np.asarray(self._fill_value_above)
+    if x_new.dtype.itemsize > 8 or low.size != 1 or high.size != 1 or not low.dtype.kind in "biuf" or not high.dtype.kind in "biuf":
+        return None
+    at, value, x = (np.ascontiguousarray(x, dtype=np.float64) for x in (self.x, self.y, x_new))
+    made = np.empty(x.shape)
+    return made if _core.straight(at, value, x, bool(self.bounds_error), float(low.item()), float(high.item()), made) else None
+
+
+def _lines_agree(original) -> bool:
+    r = np.random.default_rng(0)
+    for at in (np.sort(r.random(30)), np.r_[0.0, 0.0, 1e-9, 0.5, 0.5, 1.0]):
+        line = interp1d(at, r.normal(size=at.size), bounds_error=False, fill_value=(-7.0, 7.0))
+        x = np.r_[r.random(300) * 1.2 - 0.1, at, np.nan]
+        if original(line, x).tobytes() != _straight(line, x).tobytes():
+            return False
+    return True
+
+
 def _evaluate(original):
-    """interp1d from here on in numpy.interp, which works without the
-    interpreter lock; the splines keep it."""
+    """interp1d from here on in our own loop or in numpy.interp, which works
+    without the interpreter lock; the splines keep it."""
 
     def wrapper(self, x_new):
-        if plain(x_new) and x_new.ndim == 1 and x_new.size >= MIN_ITEMS:
-            if getattr(self, "_call", None) is interp1d._call_linear_np:
-                found = split.rows(lambda part: original(self, part), x_new)
+        if plain(x_new) and x_new.ndim == 1 and x_new.size >= MIN_LOOKUPS:
+            if getattr(self, "_call", None) is interp1d._call_linear_np and not self._extrapolate:
+                if trusted("straight", lambda: _lines_agree(original)):
+                    found = _straight(self, x_new)
+                    if found is not None:
+                        return found
+                found = split.rows(lambda part: original(self, part), x_new) if x_new.size >= MIN_ITEMS else None
                 if found is not None:
                     return found
         return original(self, x_new)
@@ -40,17 +65,8 @@ def _on_grid(self, xi):
         return None
     grid = [np.ascontiguousarray(x, dtype=np.float64) for x in self._grid]
     xi, made = np.ascontiguousarray(xi, dtype=np.float64), np.empty(len(xi))
-
-    def inside(lo, hi):
-        return _core.linear(values, grid, xi, bool(self.bounds_error), fill, made, lo, hi)
-
-    def job(lo, hi):
-        if not inside(lo, hi):
-            raise ValueError("a place outside of the grid")
-
-    if spread(job, len(xi), 64, len(xi) // MIN_QUERIES) is None and not inside(0, len(xi)):
-        return None  # scipy reports it
-    return made
+    # What is left has something for scipy to report.
+    return made if _core.linear(values, grid, xi, bool(self.bounds_error), fill, made) else None
 
 
 def _agree(original) -> bool:

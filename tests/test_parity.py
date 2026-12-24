@@ -514,11 +514,41 @@ def test_interpolate(name, data):
     check(lambda: INTERPOLATORS[name](x))
 
 
+KNOTS = {
+    "even": np.linspace(-1, 3, 50),
+    "two": np.array([0.0, 1.0]),
+    "twice": np.array([0.0, 0.0, 0.5, 0.5, 0.5, 2.0, 2.0]),
+    "skewed": np.array([0.0, 1e-300, 1e-200, 1e-100, 1e-9, 1e-8, 1e-7, 1e-6, 0.1, 1.0]),
+    "wide": np.array([-1e308, 0.0, 1e308]),
+    "far": np.array([-np.inf, 0.0, 1.0, np.inf]),
+    "many": np.sort(np.random.default_rng(26).random(40_000)),
+    "ints": np.arange(9),
+    "same": np.zeros(4),
+}
+
+
+@pytest.mark.parametrize("knots", KNOTS)
+@np.errstate(all="ignore")
+def test_straight_lines(knots):
+    at, r = KNOTS[knots], np.random.default_rng(27)
+    low, high = np.nan_to_num(at[[0, -1]].astype(float), posinf=9.0, neginf=-9.0)
+    x = np.concatenate([low + (high / 2 - low / 2) * 2 * r.random(20_000), np.tile(at, 20_000 // at.size + 1), np.nextafter(at, 9.0), np.nextafter(at, -9.0)])
+    r.shuffle(x)
+    wide = np.concatenate([x, [high + 1.0, low - 1.0, np.nan, -np.nan, np.inf, -np.inf, -0.0]])
+    for y in (r.normal(size=at.size), r.integers(0, 3, at.size), r.choice([0.0, 1.0, np.inf, -np.inf], at.size), np.where(r.random(at.size) < 0.3, np.nan, 1.0)):
+        for fill in (np.nan, 4, (1, 2.5), (np.array(3.0), np.array([4])), "extrapolate"):
+            check(lambda: interpolate.interp1d(at, y, bounds_error=False, fill_value=fill)(wide))
+        for given in (x, x[::-1], x.astype("f4"), wide, wide.reshape(-1, 1)):
+            check(lambda: interpolate.interp1d(at, y)(given))
+    check(lambda: interpolate.interp1d(at[::-1], np.arange(at.size))(x))
+    check(lambda: interpolate.interp1d(at, np.arange(at.size) * 1j)(x))
+
+
 EDGES = [0.0, -0.0, 1e-310, 1e200, -1e200, 1e-200, np.inf, -np.inf, np.nan, 1.0, -1.0]
 
 
 @pytest.mark.parametrize("metric", sorted(turbosci.distance.OWN))
-def test_own_distances(metric):
+def test_own_distances(metric, way):
     r = np.random.default_rng(10)
     for width in (*range(1, 20), 33, 3000):
         rows = 60_000 // (width + 20)
@@ -897,7 +927,7 @@ def owned(monkeypatch, f):
     def count(function):
         def wrapper(*args):
             found = function(*args)
-            done.append(found is not None and found is not False or function in (erosion, density))
+            done.append(found is not None and found is not False or function in silent)
             return found
 
         return wrapper
@@ -909,9 +939,9 @@ def owned(monkeypatch, f):
 
     plain = scipy.fft._duccfft.basic.pfft._original
     monkeypatch.setattr(scipy.fft._duccfft.basic.pfft, "_original", Transforms())
-    erosion, density = turbosci._core.image_erosion, turbosci._core.density
+    silent = [getattr(turbosci._core, name) for name in ("image_erosion", "density", "distances")]
     for name in dir(turbosci._core):
-        if name.startswith(("image_", "line_", "lines_")) and name != "image_loops" or name == "density":
+        if name.startswith(("image_", "line_", "lines_")) and name != "image_loops" or name in ("density", "distances", "linear", "straight"):
             monkeypatch.setattr(turbosci._core, name, count(getattr(turbosci._core, name)))
     f()
     return sum(done)

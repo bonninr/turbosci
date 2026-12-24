@@ -42,6 +42,16 @@ inline i64& stream_from() {  // tests set it, to have both ways looked at
 }
 inline bool goes_past(i64 bytes) { return bytes >= stream_from(); }
 
+// n results to their place, past the caches.
+template <class T>
+void put_past(const T* row, i64 n, T* out) {
+  auto* to = reinterpret_cast<char*>(out);
+  const auto* from = reinterpret_cast<const char*>(row);
+  const i64 bytes = n * static_cast<i64>(sizeof(T)), head = std::min<i64>(bytes, -reinterpret_cast<std::intptr_t>(to) & 63);
+  std::memcpy(to, from, static_cast<std::size_t>(head));
+  loops().stream(to + head, from + head, bytes - head);
+}
+
 // A row of results: worked out in the first cache, then put in its place.
 template <class T>
 class RowOut {
@@ -51,14 +61,7 @@ class RowOut {
   void done(T* out) const {
     if (past_) put(row_.get(), out);
   }
-  void put(const T* row, T* out) const {
-    auto* to = reinterpret_cast<char*>(out);
-    const auto* from = reinterpret_cast<const char*>(row);
-    i64 bytes = n_ * static_cast<i64>(sizeof(T));
-    const i64 head = std::min<i64>(bytes, -reinterpret_cast<std::intptr_t>(to) & 63);
-    std::memcpy(to, from, static_cast<std::size_t>(head));
-    loops().stream(to + head, from + head, bytes - head);
-  }
+  void put(const T* row, T* out) const { put_past(row, n_, out); }
 
  private:
   i64 n_;

@@ -86,6 +86,8 @@ Speed-up over scipy 1.18.1 on an AMD Ryzen 9 3900X (12 cores, 24 threads, AVX2),
 | fftconvolve, channels | 36.88 | 10.44 | 3.53x |
 | geometric mean of 58 cases | | | **24.74x** |
 
+On an Intel Core i3-3220 (2012: 2 cores, 4 threads, SSE4.2 without AVX2) the same 58 cases reach **3.83x**. Highest: `mannwhitneyu` of rows 17.0x, `medfilt` 16.9x. Lowest: `savgol_filter` 1.29x, `pdist` cosine 1.49x, `cdist` cosine and correlation 1.85x.
+
 ## How it works
 
 scipy's own code computes many of the values; each thread gets a part of the input that does not depend on the rest. For the others `csrc` has loops with scipy's arithmetic in scipy's order, on several rows or numbers at once:
@@ -125,8 +127,8 @@ turbosci uses private parts of scipy (`ndimage._nd_image`, `fft._duccfft`, `stat
 | Processor | Loops | State |
 |---|---|---|
 | x86-64 with AVX2 | AVX2, chosen when the module loads | tested |
+| x86-64 with SSE4.2 | SSE4, chosen when the module loads; not on Windows | tested |
 | x86-64 | SSE2 | tested |
-| x86-64 with SSE4.2 | SSE4, with `TURBOSCI_SIMD=sse4` | written, untested, off by default |
 | ARM64 | NEON | written, untested |
 | ARM64 | NEON for the special functions, with `TURBOSCI_SIMD=neon` | written, untested, off by default |
 

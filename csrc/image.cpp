@@ -55,8 +55,9 @@ const Loops& loops() {
     const bool avx2 = __builtin_cpu_supports("avx2");
     const bool sse4 = __builtin_cpu_supports("sse4.2") && __builtin_cpu_supports("popcnt");
 #endif
-    if (is("sse4") && sse4) return kSse4;  // untested, so on request only
+    if (is("sse4") && sse4) return kSse4;
     if (avx2 && !is("basic")) return kAvx2;
+    if (sse4 && !is("basic")) return kSse4;
 #endif
     (void)is;
     return kBasic;

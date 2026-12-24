@@ -758,6 +758,51 @@ def test_irfft2():
                 check(lambda: fft.irfftn(x, (shape[0], 2 * shape[1] - 1), norm=norm))
 
 
+RANKED = {
+    "plain": np.random.default_rng(19).normal(size=(130, 140)),
+    "ties": np.random.default_rng(20).integers(-5, 6, (130, 140)) * 0.5,
+    "zeros": np.where(np.random.default_rng(21).random((130, 140)) < 0.5, 0.0, -0.0),
+    "infinite": np.random.default_rng(22).choice([np.inf, -np.inf, 0.0, 1.0, -1.0, 1e-310], (130, 140)),
+    "nan": np.where(np.random.default_rng(23).random((130, 140)) < 1e-3, np.nan, RANKED_X := np.random.default_rng(24).normal(size=(130, 140))),
+    "single": RANKED_X.astype("f4"),
+    "ints": np.random.default_rng(25).integers(-9, 9, (130, 140)),
+    "gaps": np.tile(RANKED_X, (2, 2))[::2, ::2],
+    "fortran": np.asfortranarray(RANKED_X),
+    "constant": np.ones((130, 140)),
+}
+OPTIONS = [{}, {"method": "asymptotic"}, {"alternative": "less"}, {"alternative": "greater", "method": "asymptotic"}, {"alternative": "Less"}, {"alternative": "no"}, {"nan_policy": "omit"},
+           {"keepdims": True}, {"method": "exact"}, {"axis": -1}, {"axis": None}, {"axis": 2}]
+
+
+@pytest.mark.parametrize("data", RANKED)
+def test_rank_tests(data):
+    x = RANKED[data]
+    y = x[::-1, ::-1] + 0.5
+    if data == "infinite":
+        y = x[::-1, ::-1]
+    with_z = lambda found: (*found, getattr(found, "zstatistic", None))
+    for option in OPTIONS:
+        given = {"axis": 1, **option}
+        check(lambda: with_z(stats.mannwhitneyu(x, y[:, :60], **given)))
+        check(lambda: with_z(stats.wilcoxon(x, **given)))
+        check(lambda: with_z(stats.wilcoxon(x, y, correction=True, **given)))
+        if set(option) <= {"axis", "nan_policy", "keepdims"}:
+            check(lambda: tuple(stats.kruskal(x, y[:, :60], **given)))
+            check(lambda: tuple(stats.kruskal(x[:, :9], y[:, :60], x[:, 9:], y[:, 60:], **given)))
+    check(lambda: with_z(stats.mannwhitneyu(x, y[:60], False)))
+    check(lambda: with_z(stats.mannwhitneyu(x[:, :8], y, axis=1)))
+    check(lambda: with_z(stats.mannwhitneyu(x, y[0], axis=1)))
+    check(lambda: with_z(stats.mannwhitneyu(x, y.tolist(), axis=1)))
+    check(lambda: with_z(stats.mannwhitneyu(x, x[:, :0], axis=1)))
+    for zeros in ("wilcox", "pratt", "zsplit", "none"):
+        check(lambda: with_z(stats.wilcoxon(x, None, zeros)))
+    check(lambda: with_z(stats.wilcoxon(x[:50])))
+    check(lambda: with_z(stats.wilcoxon(x, y[:, 1:], axis=1)))
+    check(lambda: tuple(stats.kruskal(x)))
+    check(lambda: tuple(stats.kruskal(x, y, x.T)))
+    check(lambda: tuple(stats.kruskal(x, x[:0])))
+
+
 @pytest.mark.parametrize("workers", [1, 3, 64])
 def test_transform_workers(workers, monkeypatch):
     """Lines go to workers of scipy's C code, or to threads of our own."""

@@ -340,6 +340,76 @@ bool rank(const py::array& x, const std::string& method, py::array& ranks, const
   return x.itemsize() == 8 ? work(0.0) : work(0.0f);
 }
 
+// What rank tests need of each row (or column) of the samples side by side:
+// for every sample the sum of its ranks, of equal numbers the mean one, and
+// over all runs of t equal numbers the sum of t^3 - t. With `apart` there is
+// one sample, ranked by size without its zeros: the sums are those of the
+// positive and of the negative numbers, and `counts` says how many there were.
+// All of these are whole numbers or halves that a double holds exactly, in
+// whatever order they are added up. Returns false if there is a NaN.
+bool rank_sums(const std::vector<py::array>& samples, int axis, bool apart, Array& sums, Array& ties, Array& counts) {
+  constexpr i64 kLongest = i64{1} << 17;
+  if (samples.empty() || (axis != 0 && axis != 1) || (apart && samples.size() != 1)) return false;
+  const i64 groups = apart ? 2 : static_cast<i64>(samples.size()), rows = samples[0].ndim() == 2 ? samples[0].shape(1 - axis) : 0;
+  std::vector<i64> ends;
+  i64 n = 0;
+  for (const auto& x : samples) {
+    if (x.ndim() != 2 || !is_type<double>(x) || !(x.flags() & py::detail::npy_api::NPY_ARRAY_ALIGNED_) || x.shape(1 - axis) != rows) return false;
+    ends.push_back(n += x.shape(axis));
+  }
+  if (groups > 255 || n < 1 || n > kLongest || rows < 1 || sums.size() != rows * groups || ties.size() != rows || counts.size() != rows) return false;
+  double *to = sums.mutable_data(), *to_ties = ties.mutable_data(), *to_counts = counts.mutable_data();
+  std::atomic<bool> nan{false};
+  py::gil_scoped_release nogil;
+  ranges(rows, parts(rows, rows * n * 8), [&](i64 lo, i64 hi) {
+    Order<double> order(n);
+    const auto held = room<double>(n);
+    const auto group = room<std::uint8_t>(n);
+    if (!apart)
+      for (i64 g = 0, i = 0; g < groups; ++g)
+        for (; i < ends[static_cast<std::size_t>(g)]; ++i) group[i] = static_cast<std::uint8_t>(g);
+    std::vector<i64> twice(static_cast<std::size_t>(groups));
+    for (i64 r = lo; r < hi && !nan; ++r) {
+      i64 m = 0;
+      for (const auto& x : samples) {
+        const i64 length = x.shape(axis), step = x.strides(axis);
+        const char* from = static_cast<const char*>(x.data()) + r * x.strides(1 - axis);
+        if (!apart) {
+          if (step == sizeof(double)) std::memcpy(held.get() + m, from, static_cast<std::size_t>(length) * sizeof(double));
+          else
+            for (i64 i = 0; i < length; ++i) held[m + i] = *reinterpret_cast<const double*>(from + i * step);
+          m += length;
+          continue;
+        }
+        for (i64 i = 0; i < length; ++i) {
+          const double v = *reinterpret_cast<const double*>(from + i * step);
+          held[m] = std::fabs(v);
+          group[m] = v < 0;
+          m += v != 0;
+        }
+      }
+      if (order.sort(held.get(), m) != m) {
+        nan = true;
+        return;
+      }
+      std::fill(twice.begin(), twice.end(), 0);
+      i64 tied = 0;
+      for (i64 i = 0; i < m;) {
+        i64 end = i + 1;
+        while (end < m && order.key(end) == order.key(i)) ++end;
+        const i64 equal = end - i, rank = 2 * i + equal + 1;  // twice the rank
+        for (i64 k = i; k < end; ++k) twice[group[order.index(k)]] += rank;
+        tied += equal * equal * equal - equal;
+        i = end;
+      }
+      for (i64 g = 0; g < groups; ++g) to[r * groups + g] = static_cast<double>(twice[static_cast<std::size_t>(g)]) / 2;
+      to_ties[r] = static_cast<double>(tied);
+      to_counts[r] = static_cast<double>(m);
+    }
+  });
+  return !nan;
+}
+
 // ---- Density estimates -----------------------------------------------------
 
 // Sums over the points (n, d) of value * norm * exp(-|point - place|^2 / 2).
@@ -379,6 +449,8 @@ void add_lines(py::module_& m) {
   m.def("lines_apart", &lines_apart);
   m.def("line_resample", &resample);
   m.def("line_rank", &rank);
+  m.def("line_rank_sums", &rank_sums, py::arg("samples"), py::arg("axis"), py::arg("apart"), py::arg("sums").noconvert(), py::arg("ties").noconvert(),
+        py::arg("counts").noconvert());
   m.def("density", &density, py::arg("points"), py::arg("values"), py::arg("places"), py::arg("norm"), py::arg("out").noconvert());
 }
 

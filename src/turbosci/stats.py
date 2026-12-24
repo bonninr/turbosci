@@ -1,11 +1,14 @@
 """Ranks over rows, and density estimates."""
 from __future__ import annotations
 
+import inspect
+
 import numpy as np
 import scipy.stats
 import scipy.stats._correlation as _correlation
 import scipy.stats._kde as _kde
 import scipy.stats._mannwhitneyu as _mannwhitneyu
+import scipy.stats._morestats as _morestats
 import scipy.stats._stats_py as _stats_py
 import scipy.stats._wilcoxon as _wilcoxon
 from scipy.linalg import solve_triangular
@@ -83,6 +86,128 @@ def _ranks(original):
     return wrapper
 
 
+def _rank_sums(samples, axis, apart=False):
+    """For every row the sums of ranks of the samples, the sum of t^3 - t over
+    the ties and how many numbers were ranked; or None. See rank_sums in C++."""
+    if type(axis) is not int or not -2 <= axis < 2 or not samples:
+        return None
+    if not all(type(x) is np.ndarray and x.dtype == np.float64 and x.ndim == 2 for x in samples):
+        return None
+    n = samples[0].shape[1 - axis % 2]
+    made = np.empty((n, 2 if apart else len(samples))), np.empty(n), np.empty(n)
+    return made if _core.line_rank_sums(samples, axis % 2, apart, *made) else None
+
+
+def _sided(alternative) -> bool:
+    return type(alternative) is str and alternative in ("two-sided", "less", "greater")
+
+
+def _mannwhitneyu_sums(x, y, use_continuity=True, alternative="two-sided", axis=0, method="auto"):
+    """The test from sums of ranks, with scipy's arithmetic; or None."""
+    if type(method) is not str or method not in ("auto", "asymptotic") or type(use_continuity) is not bool or not _sided(alternative):
+        return None
+    found = _rank_sums([x, y], axis)
+    if found is None or min(x.shape[axis], y.shape[axis]) <= 8:  # few numbers have exact p-values
+        return None
+    n1, n2 = x.shape[axis], y.shape[axis]
+    sums, tied, _ = found
+    n, u = n1 + n2, sums[:, 0] - n1 * (n1 + 1) / 2
+    s = np.sqrt(n1 * n2 / 12 * ((n + 1) - tied / (n * (n - 1))))
+    above = u - n1 * n2 / 2
+    if use_continuity:
+        above -= 0.5 * _wilcoxon._correction_sign(above, alternative, np)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        z = above / s
+    p = np.clip(_stats_py._get_pvalue(z, _stats_py._SimpleNormal(), alternative, xp=np), 0.0, 1.0)
+    return _mannwhitneyu.mwu_result_object(u, p, z if method == "asymptotic" else None)
+
+
+def _wilcoxon_sums(x, y=None, zero_method="wilcox", correction=False, alternative="two-sided", method="auto", *, axis=0):
+    if type(method) is not str or method not in ("auto", "asymptotic") or type(correction) is not bool or not _sided(alternative):
+        return None
+    if type(zero_method) is not str or zero_method != "wilcox" or type(axis) is not int or x.ndim != 2 or not -2 <= axis < 2:
+        return None
+    if x.shape[axis] <= 50:  # these may have exact p-values
+        return None
+    if y is not None:
+        if type(y) is not np.ndarray or not x.dtype == y.dtype == np.float64 or x.shape != y.shape:
+            return None
+        x = x - y
+    found = _rank_sums([x], axis, True)
+    if found is None:
+        return None
+    sums, tied, count = found
+    above, below = sums[:, 0].copy(), sums[:, 1].copy()
+    mean = count * (count + 1.0) * 0.25
+    se = np.sqrt((count * (count + 1.0) * (2.0 * count + 1.0) - tied / 2) / 24)
+    z = (above - mean) / se
+    if correction:
+        z -= _wilcoxon._correction_sign(z, alternative, np) * 0.5 / se
+    p = _stats_py._get_pvalue(z, _stats_py._SimpleNormal(), alternative, xp=np)
+    if alternative == "two-sided":
+        above, z = np.minimum(above, below), -np.abs(z)
+    return _morestats.wilcoxon_result_object(above, p, None if method == "auto" else z)
+
+
+def _kruskal_sums(*samples, axis=0):
+    if not 2 <= len(samples) < 256:
+        return None
+    found = _rank_sums(samples, axis)
+    if found is None or not all(x.shape[axis] for x in samples):
+        return None
+    sums, tied, _ = found
+    counts = [np.asarray(x.shape[axis], np.float64) for x in samples]
+    n = sum(counts)
+    ties = 1 - tied / (n**3 - n)
+    squares = sum(sums[:, i] ** 2 / count for i, count in enumerate(counts))
+    h = 12.0 / (n * (n + 1)) * squares - 3 * (n + 1)
+    h /= ties
+    chi2 = _stats_py._SimpleChi2(np.asarray(len(samples) - 1, h.dtype))
+    return _stats_py.KruskalResult(h, _stats_py._get_pvalue(h, chi2, alternative="greater", symmetric=False, xp=np))
+
+
+def _from_sums(own, options):
+    """A rank test over rows that needs no ranks of single numbers. NaN, exact
+    p-values and all that is not usual go to scipy."""
+    known = inspect.signature(own)
+
+    def agrees(original) -> bool:
+        r = np.random.default_rng(0)
+        for x in (r.normal(size=(9, 130)), r.integers(-20, 21, (9, 130)) * 0.5):
+            given = (x[:, :60], x[:, 60:]) if own is not _wilcoxon_sums else (x,)
+            for option in ({}, *options):
+                a, b = original(*given, axis=1, **option), own(*given, axis=1, **option)
+                if any(p.tobytes() != q.tobytes() for p, q in zip(a, b, strict=True)):
+                    return False
+                if hasattr(a, "zstatistic") != hasattr(b, "zstatistic") or hasattr(a, "zstatistic") and a.zstatistic.tobytes() != b.zstatistic.tobytes():
+                    return False
+        return True
+
+    def make(original):
+        def wrapper(*args, **kwargs):
+            if args and type(args[0]) is np.ndarray and args[0].ndim == 2 and args[0].size >= MIN_RANKS // 2 and not split.in_worker():
+                try:
+                    given = known.bind(*args, **kwargs)
+                except TypeError:
+                    given = None
+                if given is not None and trusted(own.__name__, lambda: agrees(original)):
+                    found = own(*given.args, **given.kwargs)
+                    if found is not None:
+                        return found
+            return original(*args, **kwargs)
+
+        return wrapper
+
+    return make
+
+
+TESTS = {
+    "mannwhitneyu": _from_sums(_mannwhitneyu_sums, ({"alternative": "less", "method": "asymptotic"}, {"alternative": "greater", "use_continuity": False})),
+    "wilcoxon": _from_sums(_wilcoxon_sums, ({"alternative": "less", "method": "asymptotic"}, {"alternative": "greater", "correction": True})),
+    "kruskal": _from_sums(_kruskal_sums, ()),
+}
+
+
 def _density(points, values, xi, cholesky):
     """The estimate with our own loop. The triangular solves are scipy's.
 
@@ -138,6 +263,8 @@ class _Estimate:
 
 def install():
     patch(scipy.stats, "rankdata", _rankdata)
+    for name, make in TESTS.items():
+        patch(scipy.stats, name, make)
     patch(_stats_py, "_rankdata", _ranks)
     for module in (_correlation, _mannwhitneyu, _wilcoxon):
         put(module, "_rankdata", _stats_py._rankdata)

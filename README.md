@@ -7,109 +7,130 @@ import turbosci
 turbosci.install()
 ```
 
-Status: draft. Tested on Linux x64 with Python 3.13 and scipy 1.18. Needs turbonum, and a C++20 compiler to build.
+Status: draft. Tested on Linux x64 with Python 3.13 and scipy 1.18. Needs turbonum 0.2.0 or later, and a C++20 compiler to build.
 
 ## What is faster
 
-- **Special functions**: `erf`, `gammaln`, `expit`, `ndtr`, `gammainc` and others (`turbosci.SPECIAL`).
+- **Special functions**: `erf`, `erfc`, `ndtr`, `ndtri`, `expit`, `gammaln`, `psi` and `j0` four numbers at a time; `gammainc` and the others in `turbosci.SPECIAL` on all cores.
 - **Image filters**: gaussian, uniform, minimum, maximum, median, percentile, sobel and laplace filters, `correlate` and `convolve` of `scipy.ndimage`.
 - **Image interpolation**: `zoom`, `rotate`, `shift`, `affine_transform`, `map_coordinates` and `spline_filter`.
 - **Morphology**: grey morphology, and binary morphology in single passes.
-- **Distances**: `cdist` and `pdist` with the metrics in `turbosci.METRICS`; `KDTree.query` and `query_ball_point` when `workers` is not given.
+- **Distances**: `cdist` and `pdist` with the metrics in `turbosci.METRICS`.
+- **Neighbours**: `KDTree.query` and `query_ball_point`, in the plane and in space from a grid of cells, elsewhere on all cores when `workers` is not given.
 - **Signals**: `lfilter`, `filtfilt`, `sosfilt`, `sosfiltfilt`, `upfirdn`, `resample_poly` and `decimate` over channels; `medfilt`, `medfilt2d` and `savgol_filter`.
-- **Fourier transforms**: `fft`, `ifft`, `rfft`, `irfft`, `hfft` and `ihfft` of matrices, `fft2` and `rfft2`, and what is built on them (`hilbert`, `fftconvolve`).
+- **Fourier transforms**: `fft`, `ifft`, `rfft`, `irfft`, `hfft` and `ihfft` of matrices, `fft2` and `rfft2`, `hilbert` and `fftconvolve`.
 - **Statistics**: `rankdata`, `mannwhitneyu`, `wilcoxon` and `kruskal` over rows; `gaussian_kde`, its logarithm in one and two dimensions.
 - **Interpolators**: linear `interp1d`, `NearestNDInterpolator`, and linear `RegularGridInterpolator` from three dimensions on.
 
-Speed-up over scipy 1.18.1 on 4 cores with 8 threads, AVX2 (`python bench/bench.py`):
+Speed-up over scipy 1.18.1 on an AMD Ryzen 9 3900X (12 cores, 24 threads, AVX2), milliseconds, median of 3 rounds of the cases in `bench/bench.py`:
 
-| Case | Faster |
-|---|---|
-| RegularGridInterpolator 3-D | 20.26x |
-| cdist euclidean | 7.94x |
-| pdist cityblock | 7.50x |
-| pdist euclidean | 6.85x |
-| gaussian_kde | 6.60x |
-| gaussian_kde, 2-D | 6.55x |
-| cdist cosine | 6.04x |
-| cdist correlation | 5.72x |
-| median_filter | 5.71x |
-| medfilt | 5.70x |
-| medfilt2d | 5.65x |
-| gammaln | 5.39x |
-| gammainc | 5.10x |
-| expit | 5.04x |
-| KDTree.query | 4.99x |
-| pdist cosine | 4.92x |
-| resample_poly, channels | 4.92x |
-| map_coordinates | 4.79x |
-| ndtri | 4.77x |
-| spline_filter | 4.71x |
-| interp1d | 4.57x |
-| shift | 4.46x |
-| zoom | 4.28x |
-| NearestNDInterpolator | 4.26x |
-| erf | 4.23x |
-| psi | 4.16x |
-| ndtr | 4.13x |
-| maximum_filter | 4.13x |
-| j0 | 3.87x |
-| rankdata, rows | 3.87x |
-| affine_transform, order 1 | 3.60x |
-| binary_opening 5x5 | 3.56x |
-| irfft, rows | 3.55x |
-| rotate | 3.52x |
-| correlate 5x5 | 3.52x |
-| gaussian_filter | 3.45x |
-| decimate, channels | 3.41x |
-| uniform_filter | 3.33x |
-| binary_erosion | 3.30x |
-| rfft, rows | 3.22x |
-| rfft2 | 3.20x |
-| sosfiltfilt, channels | 3.18x |
-| lfilter, channels | 3.13x |
-| grey_dilation, structure | 3.09x |
-| fft, rows | 3.06x |
-| fft, columns | 3.06x |
-| fft2 | 3.01x |
-| maximum_filter, footprint | 2.84x |
-| sosfilt, channels | 2.83x |
-| KDTree.query_ball_point | 2.78x |
-| fftconvolve, images | 2.76x |
-| sobel | 2.63x |
-| hilbert, channels | 2.56x |
-| savgol_filter | 2.54x |
-| mannwhitneyu, rows | 2.52x |
-| kruskal, rows | 2.51x |
-| fftconvolve, channels | 2.41x |
-| wilcoxon, rows | 2.29x |
-| geometric mean of 58 cases | **4.05x** |
+| Case | scipy | turbosci | Faster |
+|---|---|---|---|
+| median_filter | 236.92 | 0.84 | 280.89x |
+| medfilt | 237.69 | 0.89 | 267.97x |
+| medfilt2d | 181.49 | 0.92 | 197.60x |
+| mannwhitneyu, rows | 179.57 | 1.49 | 120.75x |
+| RegularGridInterpolator 3-D | 23.43 | 0.33 | 71.13x |
+| maximum_filter | 34.64 | 0.49 | 70.17x |
+| wilcoxon, rows | 191.86 | 2.78 | 68.95x |
+| affine_transform, order 1 | 70.20 | 1.08 | 65.01x |
+| shift | 135.67 | 2.13 | 63.80x |
+| zoom | 184.19 | 2.99 | 61.61x |
+| kruskal, rows | 177.23 | 3.07 | 57.75x |
+| rankdata, rows | 144.85 | 2.65 | 54.73x |
+| sosfiltfilt, channels | 32.76 | 0.61 | 54.01x |
+| correlate 5x5 | 32.49 | 0.70 | 46.58x |
+| interp1d | 41.20 | 0.92 | 44.69x |
+| psi | 8.24 | 0.21 | 38.52x |
+| gaussian_kde, 2-D | 272.25 | 7.34 | 37.07x |
+| KDTree.query | 148.46 | 4.18 | 35.50x |
+| grey_dilation, structure | 18.76 | 0.55 | 34.01x |
+| gaussian_kde | 256.51 | 7.70 | 33.31x |
+| rotate | 204.09 | 6.17 | 33.09x |
+| gaussian_filter | 25.03 | 0.79 | 31.63x |
+| j0 | 4.77 | 0.15 | 31.27x |
+| decimate, channels | 37.25 | 1.37 | 27.11x |
+| cdist euclidean | 36.55 | 1.41 | 25.88x |
+| maximum_filter, footprint | 13.53 | 0.53 | 25.71x |
+| ndtr | 3.50 | 0.14 | 24.77x |
+| sosfilt, channels | 11.96 | 0.50 | 24.06x |
+| gammaln | 13.17 | 0.55 | 23.98x |
+| sobel | 11.69 | 0.50 | 23.25x |
+| binary_erosion | 24.75 | 1.11 | 22.30x |
+| cdist cosine | 28.37 | 1.34 | 21.24x |
+| lfilter, channels | 10.42 | 0.49 | 21.21x |
+| binary_opening 5x5 | 72.98 | 3.72 | 19.64x |
+| expit | 5.31 | 0.28 | 18.85x |
+| resample_poly, channels | 34.51 | 1.84 | 18.78x |
+| spline_filter | 24.42 | 1.31 | 18.68x |
+| cdist correlation | 29.20 | 1.58 | 18.54x |
+| pdist euclidean | 25.10 | 1.39 | 18.12x |
+| ndtri | 11.51 | 0.64 | 17.98x |
+| NearestNDInterpolator | 51.75 | 3.17 | 16.32x |
+| erf | 4.98 | 0.31 | 16.14x |
+| map_coordinates | 139.37 | 8.71 | 15.99x |
+| pdist cityblock | 19.63 | 1.27 | 15.43x |
+| pdist cosine | 19.13 | 1.30 | 14.72x |
+| KDTree.query_ball_point | 355.12 | 27.33 | 12.99x |
+| gammainc | 78.30 | 6.41 | 12.21x |
+| fft, rows | 8.68 | 0.76 | 11.45x |
+| rfft, rows | 5.94 | 0.59 | 10.11x |
+| uniform_filter | 13.01 | 1.35 | 9.62x |
+| savgol_filter | 12.57 | 1.48 | 8.50x |
+| rfft2 | 12.61 | 1.71 | 7.36x |
+| irfft, rows | 51.81 | 7.24 | 7.15x |
+| fft, columns | 10.24 | 1.74 | 5.89x |
+| hilbert, channels | 27.15 | 5.55 | 4.89x |
+| fftconvolve, images | 77.78 | 18.45 | 4.22x |
+| fft2 | 31.49 | 7.84 | 4.02x |
+| fftconvolve, channels | 36.88 | 10.44 | 3.53x |
+| geometric mean of 58 cases | | | **24.74x** |
 
 ## How it works
 
-scipy's own code computes most values; each thread gets a part of the input that does not depend on the rest.
+scipy's own code computes many of the values; each thread gets a part of the input that does not depend on the rest. For the others `csrc` has loops with scipy's arithmetic in scipy's order, on several rows or numbers at once:
 
-Some functions keep the interpreter lock or work on one pair of rows at a time. `csrc/kernels.cpp` has loops for them, with scipy's arithmetic in scipy's order, on eight rows at once where that helps:
+- the filters, interpolation and morphology of `scipy.ndimage`;
+- `cdist` and `pdist`: `euclidean`, `sqeuclidean`, `cityblock`, `cosine` and `correlation` of finite numbers;
+- `gaussian_kde`, linear `interp1d`, linear `RegularGridInterpolator` of `float64` values on 3 to 6 axes;
+- `lfilter` along the last axis, `sosfilt`, `upfirdn`, and ranks with their sums;
+- eight special functions, for processors with AVX2 and FMA and the GNU C library;
+- nearest neighbours and neighbours within a distance for points on two or three axes.
 
-- `cdist` and `pdist`: `euclidean`, `sqeuclidean`, `cityblock`, `cosine` and `correlation` of finite numbers.
-- `gaussian_kde`, linear `RegularGridInterpolator` of `float64` values on 3 to 6 axes, `lfilter` along the last axis and `sosfilt`.
-
-Each of these loops is compared with scipy before its first use. Where a compiler made scipy round in another way, scipy's code runs instead.
+Each of these loops is compared with scipy before its first use. Where a compiler made scipy round in another way, scipy's code runs instead. `NOTICE` names the works whose formulas the loops follow.
 
 The parts:
 
-- Filters along one axis are split along another, so running sums start where scipy starts them.
-- Filters with a footprint take the rows around a part that it reaches; `wrap` borders run in one piece.
-- An affine transform adds up offset, row and column in this order, so each row runs with an offset of its own. `zoom` and `shift` are split where the shifted row numbers are exact.
-- `pdist` with other metrics runs `cdist` on blocks of rows and keeps the part above the diagonal.
-- Fourier transforms are split at multiples of 16 lines, which keeps the groups that share a vector register.
-- Threads take the next part when they are done with one, so that a late thread does not hold up the others.
-- The logarithm of `gaussian_kde` from three dimensions on goes to scipy: its triangular solve gives other last bits for other point counts.
-- `special.errstate` is kept per thread in scipy, so special functions run in one piece while a thread asks for warnings or errors.
-- `mahalanobis` and `seuclidean` go to scipy: their parameters come from all rows.
-- When a part raises or warns, the call runs again in one piece.
+- **Special functions**: `exp`, `log`, `sin` and `cos` are computed with some 60 bits and taken where their rounding is beyond doubt; elsewhere the C library answers. Numbers outside of the usual range go to scipy's loop.
+- **Neighbours**: points and queries are sorted by cells. A query goes to scipy's tree where a rounding could decide which points it returns, or in what order.
+- **Fourier transforms**: lines are shared in multiples of 16, which keeps the groups that share a vector register. `fftconvolve`, `hilbert` and `irfft` take a few hundred rows at a time through all of their steps, so that spectra stay in the cache.
+- **Rank tests**: sums of ranks are whole or half numbers, exact in any order.
+- **Filters along one axis** are split along another, so running sums start where scipy starts them.
+- **Filters with a footprint** take the rows around a part that it reaches; `wrap` borders run in one piece.
+- **Affine transforms** add up offset, row and column in this order, so each row runs with an offset of its own. `zoom` and `shift` are split where the shifted row numbers are exact.
+- **Large results** are written past the caches.
+- **Threads** take the next part when they are done with one, so that a late thread does not hold up the others.
+
+What goes to scipy as it is:
+
+- the logarithm of `gaussian_kde` from three dimensions on: its triangular solve gives other last bits for other point counts;
+- `mahalanobis` and `seuclidean`: their parameters come from all rows;
+- special functions while a thread asks for warnings or errors with `special.errstate`, which scipy keeps per thread;
+- a call in which a part raises or warns: it runs again in one piece.
 
 turbosci uses private parts of scipy (`ndimage._nd_image`, `fft._duccfft`, `stats._stats_py._rankdata` and others), so each scipy minor release needs a test run. The supported range is in `pyproject.toml`.
+
+## Processors
+
+| Processor | Loops | State |
+|---|---|---|
+| x86-64 with AVX2 | AVX2, chosen when the module loads | tested |
+| x86-64 | SSE2 | tested |
+| x86-64 with SSE4.2 | SSE4, with `TURBOSCI_SIMD=sse4` | written, untested, off by default |
+| ARM64 | NEON | written, untested |
+| ARM64 | NEON for the special functions, with `TURBOSCI_SIMD=neon` | written, untested, off by default |
+
+`TURBOSCI_SIMD=basic` keeps to the loops for SSE2. `CMakePresets.json` has builds for one processor: `sse4`, `pi5`, `pi4` and `pi3`. `TURBO_THREADS` sets the number of threads.
 
 ## Test
 

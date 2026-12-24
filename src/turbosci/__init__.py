@@ -5,8 +5,8 @@
 
 Programs stay as they are. Each thread runs scipy's own code, or a loop that
 does the same arithmetic, on a part of the input that does not depend on the
-other parts, so the values are the same bit for bit. Small inputs and everything not listed in `install` go to scipy
-untouched.
+other parts, so the values are the same bit for bit. Small inputs and everything
+not listed in `install` go to scipy untouched.
 """
 from __future__ import annotations
 
@@ -28,8 +28,8 @@ def install() -> None:
     special: the functions in SPECIAL. ndimage: filters, interpolation, single
     passes of binary morphology. spatial: cdist and pdist with the metrics in
     METRICS, KDTree queries. signal: lfilter, filtfilt, sosfilt, sosfiltfilt,
-    upfirdn and resample_poly over channels, medfilt2d. fft: complex and real
-    transforms of matrices.
+    upfirdn and resample_poly over channels, medfilt, medfilt2d, hilbert and
+    fftconvolve. fft: complex and real transforms of matrices.
     stats: rankdata and the rank tests over rows, gaussian_kde (its logarithm
     in one and two dimensions). interpolate: linear interp1d, NearestNDInterpolator,
     linear RegularGridInterpolator from three dimensions on."""

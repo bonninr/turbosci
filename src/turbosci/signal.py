@@ -85,16 +85,17 @@ class _Fft(Module):
         if split.pieces(job, ranges) is None:
             function(input, (axis,), *after, output, 1)
 
-    def _axes(self, input, axes, norm):
-        """The axes from 0 up, or nothing where the call is to stay whole. A
+    def _axes(self, input, axes, norm, workers):
+        """The axes from 0 up, or nothing where the call is to stay whole. With
+        workers of its own, scipy groups the lines in another way. A
         factor belongs to one of two axes, so both together have none."""
-        if input.ndim != 2 or input.size < MIN_FFT or input.dtype.char not in "fdFD" or split.in_worker() or threads() < 2:
+        if workers != 1 or input.ndim != 2 or input.size < MIN_FFT or input.dtype.char not in "fdFD" or split.in_worker() or threads() < 2:
             return []
         axes = [axis + 2 if axis < 0 else axis for axis in axes]
         return axes if axes in ([0], [1]) or sorted(axes) == [0, 1] and norm == 0 else []
 
     def c2c(self, input, axes, forward, norm, out, workers):
-        found = self._axes(input, axes, norm)
+        found = self._axes(input, axes, norm, workers)
         if len(found) == 2:  # the axis with the shorter step in memory goes first
             found.sort(key=lambda axis: input.strides[axis])
             if input.dtype.kind != "c" or not input.flags.forc or out is not None:
@@ -109,7 +110,7 @@ class _Fft(Module):
 
     def r2c(self, input, axes, forward, norm, out, workers):
         # The last axis first, from real to complex.
-        found = self._axes(input, axes, norm)
+        found = self._axes(input, axes, norm, workers)
         if found and out is None:
             shape = list(input.shape)
             shape[found[-1]] = shape[found[-1]] // 2 + 1
@@ -121,7 +122,7 @@ class _Fft(Module):
         return self._original.r2c(input, axes, forward, norm, out, workers)
 
     def c2r(self, input, axes, length, forward, norm, out, workers):
-        found = self._axes(input, axes, norm)
+        found = self._axes(input, axes, norm, workers)
         if len(found) == 1 and out is None:
             shape = list(input.shape)
             shape[found[0]] = length

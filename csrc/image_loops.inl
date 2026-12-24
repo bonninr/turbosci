@@ -337,6 +337,103 @@ void spline(double* c, i64 n, const double* poles, const double* powers, int cou
   }
 }
 
+// ---- Lines -----------------------------------------------------------------
+
+constexpr i64 kMostTerms = 16;  // of a recursion
+
+// f(what line i has) for all i, in place.
+template <class F>
+TURBO_INLINE void along(double* lines, i64 n, bool back, F&& f) {
+  const i64 step = back ? -kLanes : kLanes;
+  double* at = back ? lines + (n - 1) * kLanes : lines;
+  for (i64 i = 0; i < n; ++i, at += step) f(Real::load(at)).store(at);
+}
+
+// kParts of the sections in one pass: each has its own chain of results to
+// wait for, so they overlap.
+template <int kParts>
+TURBO_INLINE void sections_of(const double* sos, double* lines, i64 n, bool back, double* state) {
+  Real z0[kParts], z1[kParts], b0[kParts], b1[kParts], b2[kParts], a1[kParts], a2[kParts];
+  for (int s = 0; s < kParts; ++s) {
+    const double* c = sos + 6 * s;
+    z0[s] = Real::load(state + 2 * s * kLanes);
+    z1[s] = Real::load(state + (2 * s + 1) * kLanes);
+    b0[s] = Real::all(c[0]), b1[s] = Real::all(c[1]), b2[s] = Real::all(c[2]), a1[s] = Real::all(c[4]), a2[s] = Real::all(c[5]);
+  }
+  along(lines, n, back, [&](Real x) TURBO_LAMBDA {
+    for (int s = 0; s < kParts; ++s) {
+      const Real y = b0[s] * x + z0[s];
+      z0[s] = b1[s] * x - a1[s] * y + z1[s];
+      z1[s] = b2[s] * x - a2[s] * y;
+      x = y;
+    }
+    return x;
+  });
+  for (int s = 0; s < kParts; ++s) {
+    z0[s].store(state + 2 * s * kLanes);
+    z1[s].store(state + (2 * s + 1) * kLanes);
+  }
+}
+
+void sections(const double* sos, i64 count, double* lines, i64 n, bool back, double* state) {
+  for (; count >= 2; count -= 2, sos += 12, state += 4 * kLanes) sections_of<2>(sos, lines, n, back, state);
+  if (count) sections_of<1>(sos, lines, n, back, state);
+}
+
+void recursive(const double* b, const double* a, i64 terms, double* lines, i64 n, bool back, double* state) {
+  Real z[kMostTerms], up[kMostTerms], down[kMostTerms];
+  const i64 last = terms - 1;
+  for (i64 k = 0; k < terms; ++k) up[k] = Real::all(b[k]), down[k] = Real::all(a[k]);
+  for (i64 k = 0; k < last; ++k) z[k] = Real::load(state + k * kLanes);
+  along(lines, n, back, [&](const Real& x) TURBO_LAMBDA {
+    const Real y = z[0] + up[0] * x;
+    for (i64 k = 1; k < last; ++k) z[k - 1] = z[k] + x * up[k] - y * down[k];
+    z[last - 1] = x * up[last] - y * down[last];
+    return y;
+  });
+  for (i64 k = 0; k < last; ++k) z[k].store(state + k * kLanes);
+}
+
+void resampled(const double* lines, const double* h, i64 taps, const i64* at, const i64* from, i64 n, double* out) {
+  // Four results at a time, so that a sum does not wait for its last step.
+  const auto some = [&](i64 k, auto count) TURBO_LAMBDA {
+    constexpr int kMany = decltype(count)::value;
+    Real sum[kMany];
+    for (int i = 0; i < kMany; ++i) sum[i] = Real::all(0.0);
+    for (i64 t = 0; t < taps; ++t)
+      for (int i = 0; i < kMany; ++i) sum[i] = sum[i] + Real::load(lines + (at[k + i] + t) * kLanes) * Real::all(h[from[k + i] + t]);
+    for (int i = 0; i < kMany; ++i) sum[i].store(out + (k + i) * kLanes);
+  };
+  i64 k = 0;
+  for (; k + 4 <= n; k += 4) some(k, std::integral_constant<int, 4>());
+  for (; k < n; ++k) some(k, std::integral_constant<int, 1>());
+}
+
+void exponents(const double* x, const double* places, i64 d, i64 step, i64 n, double* out) {
+  packs<8>(
+      n,
+      [&](i64 j) TURBO_LAMBDA {
+        Real sum = Real::all(0.0);
+        for (i64 k = 0; k < d; ++k) {
+          const Real r = Real::all(x[k]) - Real::load(places + k * step + j);
+          sum = sum + r * r;
+        }
+        ((Real::all(-1.0) * sum) / Real::all(2.0)).store(out + j);
+      },
+      [&](i64 j) TURBO_LAMBDA {
+        double sum = 0.0;
+        for (i64 k = 0; k < d; ++k) sum += (x[k] - places[k * step + j]) * (x[k] - places[k * step + j]);
+        out[j] = -sum / 2.0;
+      });
+}
+
+void add_part(const double* part, double value, double norm, i64 n, double* sum) {
+  const Real v = Real::all(value), scale = Real::all(norm);
+  i64 j = 0;
+  for (; j + 8 <= n; j += 8) (Real::load(sum + j) + v * (Real::load(part + j) * scale)).store(sum + j);
+  for (; j < n; ++j) sum[j] += value * (part[j] * norm);
+}
+
 // ---- Interpolation ---------------------------------------------------------
 
 #if defined(__GNUC__)
@@ -521,6 +618,6 @@ constexpr ImageLoops<T> table() {
 }  // namespace
 
 extern const Loops TURBOSCI_LOOPS;
-const Loops TURBOSCI_LOOPS = {table<double>(), table<float>(), bytes, spline, stream, TURBOSCI_NAME};
+const Loops TURBOSCI_LOOPS = {table<double>(), table<float>(), bytes, spline, sections, recursive, resampled, exponents, add_part, stream, TURBOSCI_NAME};
 
 }  // namespace turbosci

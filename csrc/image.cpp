@@ -15,6 +15,7 @@
 #include <memory>
 #include <vector>
 
+#include "arrays.h"
 #include "image_loops.h"
 #include "pool.h"
 
@@ -65,17 +66,6 @@ namespace {
 
 enum Mode : int { kNearest = 0, kWrap = 1, kReflect = 2, kMirror = 3, kConstant = 4, kGridWrap = 5, kGridConstant = 6 };
 
-template <class T>
-const ImageLoops<T>& of() {
-  if constexpr (sizeof(T) == 8) return loops().d;
-  else return loops().f;
-}
-
-template <class T>
-std::unique_ptr<T[]> room(i64 n) {
-  return std::make_unique_for_overwrite<T[]>(static_cast<std::size_t>(n));
-}
-
 // The place in a line of n numbers that stands for place i; -1 if there is none.
 i64 reached(i64 i, i64 n, int mode) {
   if (i >= 0 && i < n) return i;
@@ -89,15 +79,6 @@ i64 reached(i64 i, i64 n, int mode) {
       return i < n ? i : 2 * n - 2 - i;
     default: return -1;
   }
-}
-
-template <class T>
-bool is_type(const py::array& x) {
-  return x.dtype().kind() == 'f' && x.itemsize() == sizeof(T) && x.dtype().byteorder() != '>' && x.dtype().byteorder() != '!';
-}
-
-bool plain(const py::array& x) {
-  return (x.flags() & py::array::c_style) && (x.flags() & py::detail::npy_api::NPY_ARRAY_ALIGNED_) && x.size() > 0;
 }
 
 // Two arrays of the same shape and type, the second one writable.
@@ -115,31 +96,6 @@ bool typed(const py::array& x, const py::array& out, F&& f) {
   if (is_type<float>(x) && is_type<float>(out)) return f(0.0f);
   return false;
 }
-
-// Whether results of this many bytes should go past the caches.
-bool goes_past(i64 bytes) { return static_cast<std::size_t>(bytes) >= api().cache_size(); }
-
-// A row of results: worked out in the first cache, then put in its place.
-template <class T>
-class RowOut {
- public:
-  RowOut(i64 n, bool past) : n_(n), past_(past), row_(past ? room<T>(n) : nullptr) {}
-  T* at(T* out) const { return past_ ? row_.get() : out; }
-  void done(T* out) const {
-    if (!past_) return;
-    auto* to = reinterpret_cast<char*>(out);
-    const auto* from = reinterpret_cast<const char*>(row_.get());
-    i64 bytes = n_ * static_cast<i64>(sizeof(T));
-    const i64 head = std::min<i64>(bytes, -reinterpret_cast<std::intptr_t>(to) & 63);
-    std::memcpy(to, from, static_cast<std::size_t>(head));
-    loops().stream(to + head, from + head, bytes - head);
-  }
-
- private:
-  i64 n_;
-  bool past_;
-  std::unique_ptr<T[]> row_;
-};
 
 // ---- Filters along one axis ------------------------------------------------
 
@@ -385,13 +341,6 @@ class Along {
   std::atomic<bool> nan_{false};
 };
 
-struct Shape {
-  i64 outer = 1, n = 1, inner = 1;
-  Shape(const py::array& x, int axis) {
-    for (int i = 0; i < x.ndim(); ++i) (i < axis ? outer : i == axis ? n : inner) *= x.shape(i);
-  }
-};
-
 bool overlap(const py::array& x, const py::array& y) {
   const auto a = reinterpret_cast<std::uintptr_t>(x.data()), b = reinterpret_cast<std::uintptr_t>(y.data());
   return a < b + static_cast<std::size_t>(y.nbytes()) && b < a + static_cast<std::size_t>(x.nbytes());
@@ -455,51 +404,15 @@ bool spline1d(const py::array& x, const std::vector<double>& poles, int axis, py
     const auto* from = static_cast<const S*>(x.data());
     auto* to = static_cast<T*>(out.mutable_data());
     py::gil_scoped_release nogil;
-    const i64 n = s.n, inner = s.inner, size = s.outer * n * inner;
-    const auto filter = [&](double* lines) {
-      loops().spline(lines, n, poles.data(), powers.data(), static_cast<int>(poles.size()), gain, edge);
-    };
-    if (inner == 1) {
-      const i64 groups = (s.outer + kLanes - 1) / kLanes;
-      ranges(groups, parts(groups, size), [&](i64 lo, i64 hi) {
-        const auto lines = room<double>(n * kLanes);
-        const auto spare = room<T>(n);
-        for (i64 g = lo; g < hi; ++g) {
-          const S* in[kLanes];
-          T* made[kLanes];
-          for (i64 l = 0; l < kLanes; ++l) {
-            const i64 o = g * kLanes + l;
-            in[l] = from + std::min(o, s.outer - 1) * n;
-            made[l] = o < s.outer ? to + o * n : spare.get();
-          }
-          of<S>().gather(in, n, lines.get());
-          filter(lines.get());
-          of<T>().scatter(lines.get(), n, made);
-        }
-      });
-      return true;
-    }
-    constexpr i64 kGroups = 4, kWidth = kGroups * kLanes;
-    const i64 blocks = (inner + kWidth - 1) / kWidth, count = s.outer * blocks;
-    ranges(count, parts(count, size), [&](i64 lo, i64 hi) {
-      const auto held = room<double>(n * kWidth);
-      std::fill_n(held.get(), n * kWidth, 0.0);
+    const i64 n = s.n, size = s.lines() * n, blocks = s.blocks(), width = s.together();
+    ranges(blocks, parts(blocks, size), [&](i64 lo, i64 hi) {
+      const auto held = room<double>(n * width);
+      const auto spare = room<T>(n * kLanes);
       for (i64 b = lo; b < hi; ++b) {
-        const i64 c = b % blocks * kWidth, width = std::min(kWidth, inner - c), start = b / blocks * n * inner + c;
-        const auto each = [&](auto&& move) {
-          for (i64 i = 0; i < n; ++i)
-            for (i64 g = 0; g * kLanes < width; ++g) {
-              const i64 items = std::min(kLanes, width - g * kLanes);
-              move(start + i * inner + g * kLanes, held.get() + (g * n + i) * kLanes, items);
-            }
-        };
-        each([&](i64 at, double* line, i64 items) {
-          for (i64 l = 0; l < items; ++l) line[l] = static_cast<double>(from[at + l]);
-        });
-        for (i64 g = 0; g * kLanes < width; ++g) filter(held.get() + g * n * kLanes);
-        each([&](i64 at, const double* line, i64 items) {
-          for (i64 l = 0; l < items; ++l) to[at + l] = static_cast<T>(line[l]);
-        });
+        read_lines(from, s, b, held.get(), n);
+        for (i64 g = 0; g < groups(s, b); ++g)
+          loops().spline(held.get() + g * n * kLanes, n, poles.data(), powers.data(), static_cast<int>(poles.size()), gain, edge);
+        write_lines<T>(held.get(), n, s, b, to, nullptr, spare.get());
       }
     });
     return true;

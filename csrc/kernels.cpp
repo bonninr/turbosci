@@ -4,6 +4,7 @@
 // are the caller's business: each of them calls with a range of its own.
 #include "image.h"
 #include "image_loops.h"
+#include "lines.h"
 #include "pool.h"
 
 #include <pybind11/numpy.h>
@@ -225,141 +226,6 @@ void distances(const std::string& metric, const Array& a, const py::object& othe
   cosine(p);
 }
 
-// ---- Density estimates -----------------------------------------------------
-
-constexpr i64 kPlaces = 512;
-
-// -|x - place|^2 / 2 for places of `d` coordinates, those of a kind together.
-TURBO_CLONES void exponents(const double* x, const double* places, i64 d, double* out) {
-  std::fill(out, out + kPlaces, 0.0);
-  for (i64 k = 0; k < d; ++k, places += kPlaces)
-    for (i64 j = 0; j < kPlaces; ++j) {
-      const double r = x[k] - places[j];
-      out[j] += r * r;
-    }
-  for (i64 j = 0; j < kPlaces; ++j) out[j] = -out[j] / 2.0;
-}
-
-// Sums over the points (n, d) of value * norm * exp(...) at places lo ... hi - 1.
-void density(const Array& points, const Array& values, const Array& places, double norm, Array& out, i64 lo, i64 hi) {
-  need(points.ndim() == 2 && places.ndim() == 2 && points.shape(1) == places.shape(1));
-  const i64 n = points.shape(0), d = points.shape(1);
-  need(values.size() == n && out.size() == places.shape(0) && 0 <= lo && lo <= hi && hi <= out.size());
-  const double *x = points.data(), *v = values.data(), *at = places.data();
-  double* sum = out.mutable_data();
-  py::gil_scoped_release nogil;
-  std::vector<double> turned(static_cast<std::size_t>(kPlaces * d));
-  double part[kPlaces];
-  for (; lo < hi; lo += kPlaces) {
-    const i64 count = std::min(kPlaces, hi - lo);
-    for (i64 j = 0; j < count; ++j)
-      for (i64 k = 0; k < d; ++k) turned[static_cast<std::size_t>(k * kPlaces + j)] = at[(lo + j) * d + k];
-    std::fill(sum + lo, sum + lo + count, 0.0);
-    for (i64 i = 0; i < n; ++i) {
-      exponents(x + i * d, turned.data(), d, part);
-      for (i64 j = 0; j < count; ++j) sum[lo + j] += v[i] * (std::exp(part[j]) * norm);
-    }
-  }
-}
-
-// ---- Recursive filters -----------------------------------------------------
-
-// f(x) for every step of a line of n numbers, on eight lines at once: what a
-// filter waits for is its own last result.
-template <class F>
-TURBO_INLINE void lines(const double* from, double* to, i64 count, i64 n, F&& filter) {
-  for (i64 i = 0; i < count; i += kLanes) {
-    const i64 used = std::min(kLanes, count - i);
-    const double* in[kLanes];
-    double* out[kLanes];
-    double rest[kLanes];
-    for (i64 l = 0; l < kLanes; ++l) {
-      in[l] = from + (i + std::min(l, used - 1)) * n;  // the last line again
-      out[l] = to + (i + l) * n;
-    }
-    filter(i, used, [&](auto&& step) TURBO_LAMBDA {
-      for (i64 k = 0; k < n; ++k) {
-        const Lanes y = step(Lanes::gather(in, k));
-        if (used == kLanes) {
-          y.scatter(out, k);
-        } else {
-          y.store(rest);
-          for (i64 l = 0; l < used; ++l) out[l][k] = rest[l];
-        }
-      }
-    });
-  }
-}
-
-constexpr i64 kMostTerms = 16;
-
-// b and a have `terms` numbers each, divided by the first of a.
-TURBO_CLONES void recursive(const double* b, const double* a, i64 terms, const double* x, double* out, i64 count, i64 n) {
-  lines(x, out, count, n, [&](i64, i64, auto&& run) TURBO_LAMBDA {
-    Lanes z[kMostTerms], up[kMostTerms], down[kMostTerms];
-    for (i64 k = 0; k < terms; ++k) {
-      z[k] = Lanes::all(0.0);
-      up[k] = Lanes::all(b[k]);
-      down[k] = Lanes::all(a[k]);
-    }
-    const i64 last = terms - 1;
-    run([&](const Lanes& v) TURBO_LAMBDA {
-      const Lanes y = z[0] + up[0] * v;
-      for (i64 k = 1; k < last; ++k) z[k - 1] = z[k] + v * up[k] - y * down[k];
-      z[last - 1] = v * up[last] - y * down[last];
-      return y;
-    });
-  });
-}
-
-// Second-order sections of six numbers, in place; two numbers of state for
-// each line and section.
-TURBO_CLONES void sections(const double* sos, i64 parts, double* x, double* state, i64 count, i64 n) {
-  for (i64 s = 0; s < parts; ++s) {
-    const double* c = sos + 6 * s;
-    lines(x, x, count, n, [&](i64 i, i64 used, auto&& run) TURBO_LAMBDA {
-      double first[kLanes] = {}, second[kLanes] = {};
-      for (i64 l = 0; l < used; ++l) {
-        first[l] = state[((i + l) * parts + s) * 2];
-        second[l] = state[((i + l) * parts + s) * 2 + 1];
-      }
-      Lanes z0 = Lanes::load(first), z1 = Lanes::load(second);
-      const Lanes b0 = Lanes::all(c[0]), b1 = Lanes::all(c[1]), b2 = Lanes::all(c[2]), a1 = Lanes::all(c[4]), a2 = Lanes::all(c[5]);
-      run([&](const Lanes& v) TURBO_LAMBDA {
-        const Lanes y = b0 * v + z0;
-        z0 = b1 * v - a1 * y + z1;
-        z1 = b2 * v - a2 * y;
-        return y;
-      });
-      z0.store(first);
-      z1.store(second);
-      for (i64 l = 0; l < used; ++l) {
-        state[((i + l) * parts + s) * 2] = first[l];
-        state[((i + l) * parts + s) * 2 + 1] = second[l];
-      }
-    });
-  }
-}
-
-void lfilter(const Array& b, const Array& a, const Array& x, Array& out) {
-  need(x.ndim() == 2 && out.ndim() == 2 && x.shape(0) == out.shape(0) && x.shape(1) == out.shape(1));
-  need(b.size() == a.size() && b.size() > 1 && b.size() <= kMostTerms);
-  const double *up = b.data(), *down = a.data(), *from = x.data();
-  double* to = out.mutable_data();
-  const i64 terms = b.size(), count = x.shape(0), n = x.shape(1);
-  py::gil_scoped_release nogil;
-  recursive(up, down, terms, from, to, count, n);
-}
-
-void sosfilt(const Array& sos, Array& x, Array& state) {
-  need(sos.ndim() == 2 && sos.shape(1) == 6 && x.ndim() == 2 && state.size() == x.shape(0) * sos.shape(0) * 2);
-  const double* c = sos.data();
-  double *at = x.mutable_data(), *z = state.mutable_data();
-  const i64 parts = sos.shape(0), count = x.shape(0), n = x.shape(1);
-  py::gil_scoped_release nogil;
-  sections(c, parts, at, z, count, n);
-}
-
 // ---- Linear interpolation on a grid ----------------------------------------
 
 struct Axis {
@@ -470,11 +336,8 @@ PYBIND11_MODULE(_core, m) {
   turbosci::lent = capsule.get_pointer<const turbo::Api>();
   if (turbosci::lent->version < turbo::Api::kVersion) throw py::import_error("turbosci needs a newer turbonum");
   turbosci::add_image(m);
+  turbosci::add_lines(m);
   m.def("distances", &distances, py::arg("metric"), py::arg("a"), py::arg("b"), py::arg("out").noconvert(), py::arg("lo"), py::arg("hi"));
-  m.def("density", &density, py::arg("points"), py::arg("values"), py::arg("places"), py::arg("norm"), py::arg("out").noconvert(),
-        py::arg("lo"), py::arg("hi"));
-  m.def("lfilter", &lfilter, py::arg("b"), py::arg("a"), py::arg("x"), py::arg("out").noconvert());
-  m.def("sosfilt", &sosfilt, py::arg("sos"), py::arg("x").noconvert(), py::arg("state").noconvert());
   m.def("linear", &linear, py::arg("values"), py::arg("grid"), py::arg("places"), py::arg("strict"), py::arg("fill"),
         py::arg("out").noconvert(), py::arg("lo"), py::arg("hi"));
 }

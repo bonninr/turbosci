@@ -617,7 +617,64 @@ def test_own_loops_run():
         distance.pdist(P, metric)
     signal.sosfilt(SOS, X), signal.lfilter([1, 0.2], [1, -0.5], X)
     KDES["one"](SPOTS[:4000].T), INTERPOLATORS["grid_3"](SPOTS)
-    assert turbosci._common._trusted == dict.fromkeys([*turbosci.distance.OWN, "sosfilt", "lfilter", "density", "linear"], True)
+    signal.filtfilt([1, 0.2], [1, -0.5], X), signal.sosfiltfilt(SOS, X), signal.resample_poly(X, 3, 2, axis=1), signal.medfilt2d(X, 3)
+    stats.rankdata(X, axis=1)
+    for name in ("correlate1d", "uniform1d", "extreme1d", "spline", "rank", "footprint", "correlate", "zoom", "affine"):
+        WAYS[name](X, "mirror")
+    names = "sections sosfilt lfilter filtfilt sosfiltfilt upfirdn ranks density linear medfilt2d spline_filter1d rank_filter correlate zoom_shift geometric_transform".split()
+    names += ["correlate1d correlate", "uniform_filter1d uniform", "min_or_max_filter1d minimum", "min_or_max_filter1d maximum", "min_or_max_filter 0", "min_or_max_filter 1"]
+    assert turbosci._common._trusted == dict.fromkeys([*turbosci.distance.OWN, *names], True)
+
+
+SECTIONS = [signal.butter(n, 0.2, output="sos") for n in (1, 4, 5, 8)]
+LINES = {
+    "sosfilt": lambda x, axis: tuple(signal.sosfilt(s, x, axis) for s in SECTIONS),
+    "sosfilt_state": lambda x, axis: tuple(signal.sosfilt(s, x, axis, zi=np.ones([len(s)] + [2 if i == axis % x.ndim else n for i, n in enumerate(x.shape)])) for s in SECTIONS)[2],
+    "sosfiltfilt": lambda x, axis: tuple(signal.sosfiltfilt(s, x, axis) for s in SECTIONS),
+    "sosfiltfilt_pads": lambda x, axis: tuple(signal.sosfiltfilt(SECTIONS[1], x, axis, padtype=t, padlen=n) for t, n in (("even", None), ("constant", 7), (None, None), ("odd", 5))),
+    "sosfilt_scaled": lambda x, axis: signal.sosfilt(SECTIONS[1] * 2, x, axis),
+    "lfilter": lambda x, axis: tuple(signal.lfilter(b, a, x, axis) for b, a in (([1], [1, 0.5]), ([1, 2, 3], [2, 0.1]), (np.arange(16) / 99, [3, 0.1]), (np.arange(18) / 99, [3, 0.1]), ([1, 2], [0, 1, 0.5]), ([1, 2], 4), ([1j, 2], [1, 0.4]))),
+    "filtfilt": lambda x, axis: tuple(signal.filtfilt(b, a, x, axis) for b, a in (([1.0], [1, 0.5]), ([1, 2, 3], [2, 0.1]), ([1, 2], [4]))),
+    "filtfilt_gust": lambda x, axis: signal.filtfilt([1, 0.3], [1, 0.5], x, axis, method="gust"),
+    "decimate": lambda x, axis: tuple(signal.decimate(x, 3, axis=axis, ftype=t, zero_phase=z) for t in ("iir", "fir") for z in (True, False)),
+    "resample": lambda x, axis: tuple(signal.resample_poly(x, up, down, axis, padtype=t) for up, down in ((3, 2), (1, 4), (5, 1), (2, 7)) for t in ("constant", "line", "mean", "reflect")),
+    "upfirdn": lambda x, axis: tuple(signal.upfirdn(h, x, up, down, axis) for h in ([1.0], [1, 2, 3], np.arange(30.0), [1, np.inf]) for up, down in ((1, 1), (3, 2), (2, 5))),
+    "rankdata": lambda x, axis: tuple(stats.rankdata(x, m, axis=axis) for m in ("average", "min", "max", "dense", "ordinal")),
+    "rankdata_nan": lambda x, axis: tuple(stats.rankdata(x, axis=axis, nan_policy=p) for p in ("omit", "propagate")),
+    "mannwhitneyu": lambda x, axis: tuple(stats.mannwhitneyu(x, x[::-1] + 0.1, axis=axis, method="asymptotic")),
+    "wilcoxon": lambda x, axis: tuple(stats.wilcoxon(x, axis=axis, method="asymptotic", zero_method=z).pvalue for z in ("wilcox", "pratt", "zsplit")),
+    "kruskal": lambda x, axis: tuple(stats.kruskal(x, x * 1.1, axis=axis)),
+    "friedman": lambda x, axis: tuple(stats.friedmanchisquare(x, x * 1.1, x[::-1], axis=axis)),
+}
+LINED = {
+    "plain": X[:, :307],
+    "single": X[:, :307].astype("f4"),
+    "ties": np.round(X[:, :307] * 2) * 0.0 + np.round(X[:, :307]),
+    "zeros": np.where(np.abs(X[:, :307]) < 0.7, np.copysign(0.0, X[:, :307]), X[:, :307]),
+    "holes": np.where(rng.random((403, 307)) < 0.1, np.nan, X[:, :307]),
+    "infinite": np.where(rng.random((403, 307)) < 0.1, np.copysign(np.inf, X[:, :307]), X[:, :307]),
+    "wide": np.exp(X[:, :307] * 99),
+    "close": 1 + np.sort(X[:, :307], axis=1)[:, ::-1] * 1e-15,
+    "clustered": np.where(X[:, :307] > 0, 1e300, 1.0) + X[:, :307] * 1e-14,
+    "cube": X[:60, :600].reshape(30, 40, 30),
+    "fortran": np.asfortranarray(X[:, :307]),
+    "short": X[:, :9].copy(),
+}
+
+
+@pytest.fixture(params=["cached", "streamed"])
+def way(request):
+    """Results that go through the caches, and those that go past them."""
+    before = turbosci._core.stream_from(0 if request.param == "streamed" else 1 << 60)
+    yield
+    turbosci._core.stream_from(before)
+
+
+@pytest.mark.parametrize("axis", [0, 1, -1])
+@pytest.mark.parametrize("data", LINED)
+@pytest.mark.parametrize("name", LINES)
+def test_line_loops(name, data, axis, way):
+    check(lambda: LINES[name](LINED[data], axis))
 
 
 FLOATS = {
@@ -657,12 +714,19 @@ WAYS = {
 @pytest.mark.parametrize("mode", MODES[:-1])
 @pytest.mark.parametrize("data", FLOATS)
 @pytest.mark.parametrize("name", WAYS)
-def test_image_loops(name, data, mode):
+def test_image_loops(name, data, mode, way):
     if data == "holes" and name in ("map", "map_edges", "affine", "zoom", "shift"):
         pytest.skip("the splines spread NaN over whole rows; other tests have them")
     if data in ("zeros", "holes") and name == "median_modes":
         pytest.skip("the order of the steps shows")
     check(lambda: WAYS[name](FLOATS[data], mode))
+
+
+def test_large():
+    """Sizes at which results go past the caches of any processor."""
+    x = np.random.default_rng(3).normal(size=(2100, 2300))
+    for f in (lambda: ndi.gaussian_filter(x, 1), lambda: ndi.median_filter(x, 3), lambda: ndi.zoom(x, 1.1, order=1), lambda: signal.sosfiltfilt(SOS, x), lambda: signal.lfilter([1], [1, 0.5], x), lambda: signal.resample_poly(x, 3, 2, axis=1), lambda: stats.rankdata(x, axis=1)):
+        check(f)
 
 
 def test_irfft2():
@@ -714,14 +778,14 @@ def owned(monkeypatch, f):
     def count(function):
         def wrapper(*args):
             found = function(*args)
-            done.append(found is not None and found is not False or function is erosion and found is False)
+            done.append(found is not None and found is not False or function in (erosion, density))
             return found
 
         return wrapper
 
-    erosion = turbosci._core.image_erosion
+    erosion, density = turbosci._core.image_erosion, turbosci._core.density
     for name in dir(turbosci._core):
-        if name.startswith("image_") and name != "image_loops":
+        if name.startswith(("image_", "line_", "lines_")) and name != "image_loops" or name == "density":
             monkeypatch.setattr(turbosci._core, name, count(getattr(turbosci._core, name)))
     f()
     return sum(done)

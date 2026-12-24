@@ -85,6 +85,18 @@ struct Loops {
   // The prefilter of splines on lines side by side. power is pole^(n - 1) for
   // Edge::mirror and pole^n for Edge::reflect.
   void (*spline)(double* lines, i64 n, const double* poles, const double* powers, int count, double gain, Edge edge);
+  // Second-order sections, six numbers each, over lines side by side, in place
+  // from the first number to the last or back. Two states a section and line.
+  void (*sections)(const double* sos, i64 count, double* lines, i64 n, bool back, double* state);
+  // The same for one recursion with terms - 1 states a line.
+  void (*recursive)(const double* b, const double* a, i64 terms, double* lines, i64 n, bool back, double* state);
+  // Resamples lines side by side: the sums of `taps` numbers from place at[k]
+  // on times those of h from from[k] on.
+  void (*resampled)(const double* lines, const double* h, i64 taps, const i64* at, const i64* from, i64 n, double* out);
+  // -|x - place|^2 / 2 for n places of d coordinates, those of a kind `step`
+  // apart, and sum += value * (part * norm).
+  void (*exponents)(const double* x, const double* places, i64 d, i64 step, i64 n, double* out);
+  void (*add_part)(const double* part, double value, double norm, i64 n, double* sum);
   // Copies whole cache lines past the caches; `to` starts one.
   void (*stream)(void* to, const void* from, i64 bytes);
   const char* name;

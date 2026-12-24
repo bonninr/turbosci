@@ -10,6 +10,7 @@ untouched.
 """
 from __future__ import annotations
 
+import turbonum
 from turbonum import set_threads, split, threads
 
 from . import distance, image, interpolate, signal, special, stats
@@ -34,6 +35,10 @@ def install() -> None:
     linear RegularGridInterpolator from three dimensions on."""
     if _undo:
         return
+    # The numpy steps in between, unless the program did this itself.
+    if not turbonum.installed():
+        turbonum.install()
+        _undo.append(turbonum.uninstall)
     try:
         for module in (special, image, distance, signal, stats, interpolate):
             module.install()

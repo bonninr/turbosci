@@ -100,9 +100,13 @@ ratios = []
 for name, f in cases.items():
     plain, turbo = [], []
     for _ in range(ROUNDS + 1):
+        # Once more before the clock starts: either engine as it is in the middle
+        # of a program, not right after the switch.
         turbosci.uninstall()
+        once(f)
         plain.append(once(f))
         turbosci.install()
+        once(f)
         turbo.append(once(f))
     p, t = statistics.median(plain[1:]), statistics.median(turbo[1:])
     ratios.append(p / t)

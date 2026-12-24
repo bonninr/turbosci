@@ -3,25 +3,41 @@ import warnings
 
 import numpy as np
 import pytest
+import scipy
+import scipy.fft as fft
+import scipy.interpolate as interpolate
 import scipy.ndimage as ndi
 import scipy.signal as signal
 import scipy.special as special
 import scipy.stats as stats
-from scipy.spatial import distance
+from scipy.spatial import KDTree, distance
 
 import turbosci
+import turbosci.signal
 
 rng = np.random.default_rng(0)
 X = rng.normal(size=(403, 601))
 HOLES = X.copy()
 HOLES[::37, ::41] = np.nan
 CUBE = rng.integers(0, 255, (41, 53, 67)).astype(np.uint8)
-A, B = rng.random((501, 7)), rng.random((403, 7))
+A, B = rng.random((1201, 7)), rng.random((803, 7))
 SOS = signal.butter(4, 0.1, output="sos")
 
 
+# Smaller than in use, so that arrays of a test's size are split.
+LEAST = {
+    "image.MIN_READS": 1 << 16,
+    "image.MIN_POINTS": 1 << 14,
+    "distance.MIN_WORK": 1 << 18,
+    "signal.MIN_FFT": 1 << 16,
+    "stats.MIN_PAIRS": 1 << 16,
+}
+
+
 @pytest.fixture(autouse=True)
-def _clean():
+def _clean(monkeypatch):
+    for name, value in LEAST.items():
+        monkeypatch.setattr(f"turbosci.{name}", value)
     turbosci.uninstall()
     turbosci.set_threads(4)
     yield
@@ -39,15 +55,23 @@ def outcome(f):
     return result, sorted({str(w.message) for w in seen})
 
 
+def layout(x):
+    """The axes from the longest step in memory to the shortest: C or Fortran
+    order and those between. scipy at times returns a view with gaps."""
+    return sorted((i for i in range(x.ndim) if x.shape[i] > 1), key=lambda i: -abs(x.strides[i]))
+
+
 def check(f):
     turbosci.uninstall()
     expected = outcome(f)
     turbosci.install()
     found = outcome(f)
     assert expected[1] == found[1]
+    assert type(expected[0]) is type(found[0])
     for x, y in zip(*(r if isinstance(r, tuple) else (r,) for r in (expected[0], found[0])), strict=True):
-        if isinstance(x, np.ndarray):
+        if isinstance(x, np.ndarray) and x.dtype != object:
             assert x.dtype == y.dtype and x.shape == y.shape and x.tobytes() == y.tobytes()
+            assert layout(x) == layout(y)
         else:
             assert repr(x) == repr(y)
 
@@ -145,12 +169,365 @@ def test_signal(name, data, axis):
     check(lambda: SIGNALS[name](x, axis))
 
 
+def _out(f, x, *args, **kwargs):
+    """Into an array of the caller, with room around it."""
+    room = np.full([n + 2 for n in np.shape(f(x, *args, **kwargs))], 7, dtype="f4")
+    f(x, *args, output=room[(slice(1, -1),) * room.ndim], **kwargs)
+    return room
+
+
+def _same(f, x, *args, **kwargs):
+    """The output is the input."""
+    x = x.copy()
+    f(x, *args, output=x, **kwargs)
+    return x
+
+
+def _cross(x):
+    return ndi.generate_binary_structure(x.ndim, 1)
+
+
+def _spots(x, shape=None):
+    return np.random.default_rng(1).uniform(-9, 70, (x.ndim, *(shape or (150, 200))))
+
+
+TURN = np.array([[0.9, 0.2, 0.013], [-0.21, 0.93, 0.1], [0.03, 0.1, 1.1]])
+WARPS = {
+    "spline": lambda x, m: ndi.spline_filter(x, 3, mode=m),
+    "spline_5": lambda x, m: ndi.spline_filter(x, 5, np.float32, mode=m),
+    "spline_1d": lambda x, m: ndi.spline_filter1d(x, 2, 0, mode=m),
+    "spline_same": lambda x, m: _same(ndi.spline_filter, x.astype(float), mode=m),
+    "map": lambda x, m: ndi.map_coordinates(x, _spots(x), mode=m, cval=3),
+    "map_line": lambda x, m: ndi.map_coordinates(x, _spots(x, (30_000,)), order=1, mode=m),
+    "map_ints": lambda x, m: ndi.map_coordinates(x, _spots(x).astype(int), order=2, mode=m),
+    "map_raw": lambda x, m: ndi.map_coordinates(x, np.asfortranarray(_spots(x)), order=4, mode=m, prefilter=False),
+    "map_out": lambda x, m: _out(ndi.map_coordinates, x, _spots(x), order=0, mode=m),
+    "map_wide": lambda x, m: ndi.map_coordinates(x, _spots(x, (3, 9000)), order=1, mode=m),
+    "affine": lambda x, m: ndi.affine_transform(x, TURN[: x.ndim, : x.ndim], 1.7, mode=m, cval=2),
+    "affine_1": lambda x, m: ndi.affine_transform(x, TURN[: x.ndim, : x.ndim], [0.3, -7, 1][: x.ndim], order=1, mode=m),
+    "affine_0": lambda x, m: _out(ndi.affine_transform, x, TURN[: x.ndim, : x.ndim], order=0, mode=m),
+    "affine_plane": lambda x, m: ndi.affine_transform(x, TURN[: x.ndim, :2], 1, (170, 140), order=1, mode=m),
+    "affine_line": lambda x, m: ndi.affine_transform(x, TURN[: x.ndim, :1] / 99, 1, (30_000,), order=1, mode=m),
+    "affine_diagonal": lambda x, m: ndi.affine_transform(x, [0.7, 1.3, 1][: x.ndim], [0, 1.1, 0.3][: x.ndim], order=2, mode=m),
+    "affine_homogeneous": lambda x, m: ndi.affine_transform(x, np.eye(x.ndim + 1) * 0.9 + np.eye(x.ndim + 1)[-1:].T * np.eye(x.ndim + 1)[-1:] * 0.1, mode=m),
+    "affine_nan": lambda x, m: ndi.affine_transform(x, np.eye(x.ndim) * np.inf, order=1, mode=m),
+    "affine_same": lambda x, m: _same(ndi.affine_transform, x, TURN[: x.ndim, : x.ndim], order=1, mode=m),
+    "zoom": lambda x, m: ndi.zoom(x, 0.83, mode=m),
+    "zoom_up": lambda x, m: ndi.zoom(x, (1.3, 1.1, 0.7)[: x.ndim], order=1, mode=m, cval=1),
+    "zoom_grid": lambda x, m: ndi.zoom(x, 1.21, order=2, mode=m, grid_mode=True),
+    "zoom_grid_0": lambda x, m: ndi.zoom(x, 1.21, order=0, mode=m, grid_mode=True),
+    "zoom_raw": lambda x, m: ndi.zoom(x, 1, order=5, mode=m, prefilter=False),
+    "zoom_out": lambda x, m: _out(ndi.zoom, x, 1.1, mode=m),
+    "shift": lambda x, m: ndi.shift(x, 3, mode=m),
+    "shift_part": lambda x, m: ndi.shift(x, (2.37, 0, 0.1)[: x.ndim], mode=m, cval=5),
+    "shift_all": lambda x, m: ndi.shift(x, 2.37, order=1, mode=m),
+    "shift_half": lambda x, m: ndi.shift(x, -20.5, order=0, mode=m),
+    "rotate": lambda x, m: ndi.rotate(x[:, :400], 33, mode=m),
+    "rotate_1": lambda x, m: ndi.rotate(x[:, :400], 200, axes=(0, x.ndim - 1), reshape=False, order=1, mode=m),
+    "rotate_90": lambda x, m: ndi.rotate(x, 90, mode=m),
+    "geometric": lambda x, m: ndi.geometric_transform(x[(slice(130),) * 2], lambda at: [a * 0.9 for a in at], order=1, mode=m),
+    "bad_order": lambda x, m: ndi.zoom(x, 2, order=6, mode=m),
+    "bad_matrix": lambda x, m: ndi.affine_transform(x, np.ones((x.ndim, 5)), mode=m),
+    "bad_spots": lambda x, m: ndi.map_coordinates(x, np.ones((7, 200, 200)), mode=m),
+    "complex": lambda x, m: ndi.rotate(np.nan_to_num(x[:, :400]) * (1 + 2j), 20, order=1, mode=m, cval=1j),
+}
+IMAGES = {
+    "matrix": X[:, :307],
+    "holes": HOLES[:, :307],
+    "cube": CUBE,
+    "single": X[:, :307].astype("f4"),
+    "fortran": np.asfortranarray(X[:, :307]),
+    "thin": X.reshape(-1)[:80_000].reshape(4, -1),
+    "swapped": X[:200].astype(">f8"),
+    "masked": np.ma.masked_greater(X[:200], 1),
+}
+MODES = ["reflect", "constant", "nearest", "mirror", "wrap", "grid-constant", "grid-wrap", "nope"]
+
+
+def _with_modes(modes, *all_of):
+    """Every mode for the images named, three of them for the others."""
+    return [(d, m) for d in IMAGES for m in modes if d in all_of or m in ("constant", "mirror", "wrap")]
+
+
+@pytest.mark.parametrize("data,mode", _with_modes(MODES, "matrix", "cube"))
+@pytest.mark.parametrize("name", WARPS)
+def test_warp(name, data, mode):
+    check(lambda: WARPS[name](IMAGES[data], mode))
+
+
+KERNEL = np.random.default_rng(2).normal(size=(5, 4, 3))
+RAGGED = KERNEL > -0.5
+SHAPES = {
+    "correlate": lambda x, m: ndi.correlate(x, KERNEL[..., 0][(...,) + (None,) * (x.ndim - 2)], mode=m, cval=2),
+    "convolve": lambda x, m: ndi.convolve(x, KERNEL[..., : x.ndim][: 3, :, 0] if x.ndim == 2 else KERNEL, mode=m, origin=1),
+    "convolve_out": lambda x, m: _out(ndi.convolve, x, np.ones((3,) * x.ndim), mode=m),
+    "convolve_same": lambda x, m: _same(ndi.convolve, x, np.ones((3,) * x.ndim), mode=m),
+    "convolve_axes": lambda x, m: ndi.convolve(x, KERNEL[0], mode=m, axes=(0, 1)),
+    "maximum": lambda x, m: ndi.maximum_filter(x, footprint=_cross(x), mode=m),
+    "minimum_origin": lambda x, m: ndi.minimum_filter(x, footprint=RAGGED[..., 0][(...,) + (None,) * (x.ndim - 2)], origin=(-2, 1, 0)[: x.ndim], mode=m, cval=-1),
+    "minimum_tall": lambda x, m: ndi.minimum_filter(x, footprint=np.eye(9)[(...,) + (None,) * (x.ndim - 2)], mode=m),
+    "erosion": lambda x, m: ndi.grey_erosion(x, footprint=_cross(x), mode=m),
+    "dilation": lambda x, m: ndi.grey_dilation(x, structure=KERNEL[:3, :3, 0][(...,) + (None,) * (x.ndim - 2)], mode=m),
+    "closing": lambda x, m: ndi.grey_closing(x, size=3, mode=m),
+    "gradient": lambda x, m: ndi.morphological_gradient(x, footprint=_cross(x), mode=m),
+    "tophat": lambda x, m: ndi.white_tophat(x, structure=np.ones((3,) * x.ndim), mode=m),
+    "complex": lambda x, m: ndi.convolve(x, KERNEL[..., 0][(...,) + (None,) * (x.ndim - 2)] * 1j, mode=m),
+    "bad_origin": lambda x, m: ndi.convolve(x, np.ones((3,) * x.ndim), mode=m, origin=2),
+    "bad_shape": lambda x, m: ndi.convolve(x, np.ones(3), mode=m),
+}
+
+
+@pytest.mark.parametrize("data,mode", _with_modes([*MODES[:5], "nope"], "matrix", "cube"))
+@pytest.mark.parametrize("name", SHAPES)
+def test_shape(name, data, mode):
+    check(lambda: SHAPES[name](IMAGES[data], mode))
+
+
+BINARY = {
+    "erosion": lambda x, b: ndi.binary_erosion(x, border_value=b),
+    "erosion_origin": lambda x, b: ndi.binary_erosion(x, RAGGED[..., 0][(...,) + (None,) * (x.ndim - 2)], border_value=b, origin=(1, -2, 0)[: x.ndim]),
+    "erosion_mask": lambda x, b: ndi.binary_erosion(x, np.ones((3,) * x.ndim), mask=x > 0.4, border_value=b),
+    "erosion_out": lambda x, b: _out(ndi.binary_erosion, x, border_value=b),
+    "erosion_same": lambda x, b: _same(ndi.binary_erosion, x, border_value=b),
+    "dilation": lambda x, b: ndi.binary_dilation(x, border_value=b),
+    "dilation_even": lambda x, b: ndi.binary_dilation(x, np.ones((4,) * x.ndim), border_value=b),
+    "three": lambda x, b: ndi.binary_dilation(x, iterations=3, border_value=b),
+    "three_brute": lambda x, b: ndi.binary_dilation(x, iterations=3, border_value=b, brute_force=True),
+    "until": lambda x, b: ndi.binary_erosion(x, iterations=0, border_value=b, brute_force=True),
+    "until_mask": lambda x, b: ndi.binary_dilation(x > 2, iterations=-1, mask=x < 2.5, border_value=b, brute_force=True),
+    "opening": lambda x, b: ndi.binary_opening(x, border_value=b),
+    "closing": lambda x, b: ndi.binary_closing(x, np.ones((3,) * x.ndim), border_value=b),
+    "hit": lambda x, b: ndi.binary_hit_or_miss(x),
+    "fill": lambda x, b: ndi.binary_fill_holes(x),
+    "distance": lambda x, b: ndi.distance_transform_edt(x),
+    "bad_mask": lambda x, b: ndi.binary_erosion(x, mask=np.ones(3), border_value=b),
+    "empty": lambda x, b: ndi.binary_erosion(x, np.zeros((3,) * x.ndim), border_value=b),
+}
+
+
+@pytest.mark.parametrize("border", [0, 1])
+@pytest.mark.parametrize("data", [*IMAGES, "bool", "full"])
+@pytest.mark.parametrize("name", BINARY)
+def test_binary(name, data, border):
+    x = {"bool": X > -0.8, "full": np.ones((300, 301), bool)}.get(data)
+    x = np.maximum(np.nan_to_num(IMAGES[data]), 0) if x is None else x
+    check(lambda: BINARY[name](x, border))
+
+
+P = rng.random((1301, 7))
+P[5] = P[9] = 0
+
+
+@pytest.mark.parametrize("metric", sorted(turbosci.METRICS) + ["seuclidean", "mahalanobis", "nope", 5])
+def test_pdist(metric):
+    holes = P.copy()
+    holes[::50, 1] = np.nan
+    for x in (P, P > 0.5, P.astype("f4"), (P * 5).astype(int), np.asfortranarray(P), P[::-1, ::2], holes, P[:1250], P[:, :1]):
+        check(lambda: distance.pdist(x, metric))
+    check(lambda: distance.pdist(P, metric, out=np.zeros(1301 * 650)))
+    check(lambda: distance.pdist(P, metric, out=np.zeros(5)))
+    check(lambda: distance.pdist(P[:100], metric, w=np.arange(7)))
+    check(lambda: distance.pdist(P[:, 0], metric))
+
+
+def test_pdist_arguments():
+    for p in (1, 1.5, 3, np.inf, 0.5, -1):
+        check(lambda: distance.pdist(P, "minkowski", p=p))
+    check(lambda: distance.pdist(P, "euclidean", p=3))
+    check(lambda: distance.pdist(P.tolist()))
+    check(lambda: distance.pdist(np.ma.masked_greater(P, 0.9)))
+
+
+TREES = {
+    "query": lambda t, x: t.query(x),
+    "query_k": lambda t, x: t.query(x, 5),
+    "query_list": lambda t, x: t.query(x, k=[2, 4], p=1),
+    "query_bound": lambda t, x: t.query(x, 3, 0.1, 2, distance_upper_bound=0.05),
+    "query_workers": lambda t, x: t.query(x, workers=2),
+    "query_none": lambda t, x: t.query(x, workers=0),
+    "query_bad": lambda t, x: t.query(x, k=0),
+    "query_row": lambda t, x: t.query(x[0]),
+    "query_shape": lambda t, x: t.query(x[:, :2]),
+    "query_folded": lambda t, x: t.query(x[:2000].reshape(40, 50, -1), 2),
+    "ball": lambda t, x: t.query_ball_point(x, 0.1),
+    "ball_all": lambda t, x: t.query_ball_point(x, np.linspace(0, 0.2, len(x)), 1, 0.1, return_sorted=False),
+    "ball_length": lambda t, x: t.query_ball_point(x, 0.1, return_length=True),
+}
+
+
+@pytest.mark.parametrize("data", ["plain", "ties", "holes", "single"])
+@pytest.mark.parametrize("name", TREES)
+def test_tree(name, data):
+    r = np.random.default_rng(3)
+    tree, x = KDTree(r.random((3000, 3))), r.random((5000, 3))
+    if data == "ties":
+        tree, x = KDTree(r.integers(0, 9, (3000, 3)) / 9), r.integers(0, 9, (5000, 3)) / 9
+    elif data == "holes":
+        x[70, 1] = np.nan
+    elif data == "single":
+        x = np.asfortranarray(x.astype("f4"))
+    check(lambda: TREES[name](tree, x))
+
+
+MORE = {
+    "savgol": lambda x, axis: signal.savgol_filter(x, 11, 3, axis=axis),
+    "savgol_wrap": lambda x, axis: signal.savgol_filter(x, 7, 2, deriv=1, axis=axis, mode="wrap"),
+    "resample": lambda x, axis: signal.resample_poly(x, 3, 2, axis=axis),
+    "resample_line": lambda x, axis: signal.resample_poly(x, 2, 5, axis=axis, padtype="line"),
+    "resample_mean": lambda x, axis: signal.resample_poly(x, 1, 4, axis=axis, padtype="mean"),
+    "upfirdn": lambda x, axis: signal.upfirdn([1, 2, 3.5], x, 2, 3, axis=axis),
+    "upfirdn_mode": lambda x, axis: signal.upfirdn(np.arange(9) * 1j, x, 1, 2, axis=axis, mode="reflect"),
+    "decimate": lambda x, axis: signal.decimate(x, 4, axis=axis),
+    "medfilt2d": lambda x, axis: signal.medfilt2d(x, 5),
+    "medfilt2d_wide": lambda x, axis: signal.medfilt2d(x, (1, 9)[:: 1 if axis else -1]),
+    "medfilt2d_even": lambda x, axis: signal.medfilt2d(x, 4),
+    "medfilt": lambda x, axis: signal.medfilt(x, 3),
+    "fftconvolve": lambda x, axis: signal.fftconvolve(x, x[:50, :60], "same"),
+    "fftconvolve_axes": lambda x, axis: signal.fftconvolve(x, x[::-1], axes=axis),
+    "oaconvolve": lambda x, axis: signal.oaconvolve(x, x[:20, :21]),
+    "welch": lambda x, axis: signal.welch(x, nperseg=128, axis=axis),
+    "welch_line": lambda x, axis: signal.welch(x.ravel()),
+    "spectrogram": lambda x, axis: signal.spectrogram(x, nperseg=64, axis=axis),
+    "stft": lambda x, axis: signal.stft(x, nperseg=100, axis=axis),
+    "hilbert": lambda x, axis: signal.hilbert(x, axis=axis),
+    "mannwhitneyu": lambda x, axis: tuple(stats.mannwhitneyu(x, x[::-1, ::-1] + 0.1, axis=axis)),
+    "wilcoxon": lambda x, axis: tuple(stats.wilcoxon(x, axis=axis)),
+    "kruskal": lambda x, axis: tuple(stats.kruskal(x, x[::-1, ::-1] + 0.1, axis=axis)),
+    "friedman": lambda x, axis: tuple(stats.friedmanchisquare(x, x[::-1] * 1.1, x[:, ::-1] + 0.1, axis=axis)),
+    "kendall": lambda x, axis: tuple(stats.kendalltau(x[0], x[1])),
+    "spearman": lambda x, axis: tuple(stats.spearmanr(x[:, :40], axis=0)),
+}
+
+
+@pytest.mark.parametrize("axis", [0, 1, 5])
+@pytest.mark.parametrize("data", ["matrix", "holes", "single", "ints", "bytes", "fortran", "list"])
+@pytest.mark.parametrize("name", MORE)
+def test_more(name, data, axis):
+    x = {
+        "matrix": X, "holes": HOLES, "single": X.astype("f4"), "ints": (X * 10).astype(int), "fortran": np.asfortranarray(X),
+        "bytes": (np.clip(X * 40 + 128, 0, 255)).astype("u1"), "list": X,
+    }[data]  # fmt: skip
+    if data == "holes" and name in ("medfilt", "medfilt2d", "medfilt2d_wide"):
+        pytest.skip("scipy leaves the rank of NaN undefined")
+    if data == "list" and name in ("savgol", "medfilt2d", "wilcoxon"):
+        x = X.tolist()
+    check(lambda: MORE[name](x, axis))
+
+
+def _overwritten(f, x):
+    return f(x, axis=0, overwrite_x=True), x
+
+
+FFTS = "fft ifft rfft irfft hfft ihfft fftn ifftn rfftn irfftn dct idst dctn".split()
+LENGTHS = [(603, 601), (69, 4096), (3, 100_000), (30_000, 9), (43, 64, 101), (262_144,), (100_003,)]
+
+
+@pytest.mark.parametrize("shape,dtype", [(s, t) for s in LENGTHS for t in "f8 f4 c16 c8".split()] + [(LENGTHS[0], t) for t in "i4 >f8 f2".split()])
+def test_fft(shape, dtype):
+    r = np.random.default_rng(4)
+    x = (r.normal(size=shape) * 100 + (1j * r.normal(size=shape) if "c" in dtype else 0)).astype(dtype)
+    for name in FFTS:
+        f = getattr(fft, name)
+        if name.endswith("n"):
+            check(lambda: f(x))
+            check(lambda: f(x, axes=[0], norm="ortho"))
+            check(lambda: f(x, 500, axes=-1))
+        else:
+            check(lambda: f(x, axis=0))
+            check(lambda: f(x, n=64, axis=-1, norm="forward"))
+    for kind in (1, 3, 4):
+        check(lambda: (fft.dct(x, kind), fft.idst(x, kind, axis=0)))
+    turned = np.asfortranarray(x)
+    check(lambda: (fft.fft(turned), fft.rfft(turned.real, axis=0), fft.fft(turned[:, 1:], axis=0) if x.ndim > 1 else None))
+    check(lambda: fft.fft(x, axis=7))
+    check(lambda: fft.fft(x, workers=3))
+    check(lambda: fft.fft(x, workers=0))
+    if x.ndim > 1:
+        check(lambda: fft.fft2(x + 0j, overwrite_x=True))
+        check(lambda: (fft.fft2(x + 0j, axes=(1, 0)), fft.fft2(turned + 0j), fft.ifft2(turned + 0j, norm="forward")))
+        check(lambda: fft.rfft2(turned.real, axes=(1, 0)))
+        check(lambda: _overwritten(fft.ifft, x + 0j))
+
+
+def _kde(d, n=700, **kwargs):
+    r = np.random.default_rng(5)
+    return stats.gaussian_kde(r.normal(size=(d, n)), **kwargs)
+
+
+KDES = {
+    "one": lambda x: _kde(1)(x[0]),
+    "two": lambda x: _kde(2)(x[:2]),
+    "three": lambda x: _kde(3)(x[:3]),
+    "weights": lambda x: _kde(1, weights=np.arange(700.0))(x[0]),
+    "log": lambda x: _kde(2, bw_method=0.1).logpdf(x[:2]),
+    "single": lambda x: _kde(1)(x[0].astype("f4")),
+    "wrong": lambda x: _kde(2)(x[:3]),
+    "holes": lambda x: _kde(1)(np.where(x[0] > 1, np.nan, x[0])),
+}
+
+
+@pytest.mark.parametrize("name", KDES)
+def test_kde(name):
+    x = np.random.default_rng(6).normal(size=(3, 4001))
+    check(lambda: KDES[name](x))
+    check(lambda: KDES[name](np.asfortranarray(x)))
+    check(lambda: KDES[name](x[:, :1]))
+
+
+GRID = np.linspace(0, 1, 41)
+LINE, PLANE, SOLID = (np.random.default_rng(7).normal(size=(41,) * d) for d in (1, 2, 3))
+CLOUD = np.random.default_rng(8).random((500, 2))
+INTERPOLATORS = {
+    "interp1d": lambda x: interpolate.interp1d(GRID, LINE)(x[:, 0]),
+    "interp1d_fill": lambda x: interpolate.interp1d(GRID, LINE, bounds_error=False, fill_value=(5, 6))(x * 1.2 - 0.1),
+    "interp1d_out": lambda x: interpolate.interp1d(GRID, LINE)(x * 1.2 - 0.1),
+    "interp1d_extend": lambda x: interpolate.interp1d(GRID, LINE, fill_value="extrapolate")(x * 1.2 - 0.1),
+    "interp1d_rows": lambda x: interpolate.interp1d(GRID, PLANE)(x[:, 0]),
+    "interp1d_cubic": lambda x: interpolate.interp1d(GRID, LINE, "cubic")(x[:, 0]),
+    "interp1d_nearest": lambda x: interpolate.interp1d(GRID, LINE, "nearest")(x[:, 0]),
+    "grid": lambda x: interpolate.RegularGridInterpolator((GRID, GRID), PLANE)(x[:, :2]),
+    "grid_3": lambda x: interpolate.RegularGridInterpolator((GRID,) * 3, SOLID)(x),
+    "grid_rows": lambda x: interpolate.RegularGridInterpolator((GRID,) * 2, SOLID)(x[:, :2], "nearest"),
+    "grid_nearest": lambda x: interpolate.RegularGridInterpolator((GRID,) * 3, SOLID, "nearest")(x),
+    "grid_out": lambda x: interpolate.RegularGridInterpolator((GRID,) * 3, SOLID)(x * 1.2 - 0.1),
+    "grid_fill": lambda x: interpolate.RegularGridInterpolator((GRID,) * 3, SOLID, bounds_error=False)(x * 1.2 - 0.1),
+    "grid_extend": lambda x: interpolate.RegularGridInterpolator((GRID,) * 3, SOLID, bounds_error=False, fill_value=None)(x * 1.2 - 0.1),
+    "grid_cubic": lambda x: interpolate.RegularGridInterpolator((GRID,) * 2, PLANE)(x[:, :2], "cubic"),
+    "grid_wrong": lambda x: interpolate.RegularGridInterpolator((GRID,) * 2, PLANE)(x),
+    "grid_method": lambda x: interpolate.RegularGridInterpolator((GRID,) * 2, PLANE)(x[:, :2], "nope"),
+    "interpn": lambda x: interpolate.interpn((GRID,) * 3, SOLID * 1j, x),
+    "nearest": lambda x: interpolate.NearestNDInterpolator(CLOUD, PLANE[0].repeat(13)[:500])(x[:, :2]),
+    "nearest_pair": lambda x: interpolate.NearestNDInterpolator(CLOUD, SOLID.reshape(-1, 1)[:500])(x[:, 0], x[:, 1]),
+    "nearest_bound": lambda x: interpolate.NearestNDInterpolator(CLOUD, np.arange(500))(x[:, :2], distance_upper_bound=0.01),
+    "griddata": lambda x: interpolate.griddata(CLOUD, np.arange(500), x[:, :2], "nearest"),
+}
+
+
+@pytest.mark.parametrize("data", ["plain", "holes", "single", "fortran", "few"])
+@pytest.mark.parametrize("name", INTERPOLATORS)
+def test_interpolate(name, data):
+    x = np.random.default_rng(9).random((70_001, 3))
+    if data == "holes":
+        x[::333] = np.nan
+    x = {"single": x.astype("f4"), "fortran": np.asfortranarray(x), "few": x[:50]}.get(data, x)
+    check(lambda: INTERPOLATORS[name](x))
+
+
 def test_uninstall():
-    before = ndi._filters._nd_image, distance.cdist, special.seterr
+    places = [scipy.fft._duccfft.basic, scipy.signal, scipy.signal._signaltools, scipy.signal._upfirdn, scipy.stats, scipy.special]
+    places += [getattr(ndi, name) for name in ("_filters", "_interpolation", "_morphology")]
+    places += [getattr(stats, name) for name in ("_stats_py", "_kde", "_correlation", "_mannwhitneyu", "_wilcoxon")]
+    places += [distance, KDTree, special._ufuncs, scipy.interpolate.interp1d]
+    places += [scipy.interpolate.RegularGridInterpolator, scipy.interpolate.NearestNDInterpolator]
+    before = [dict(vars(place)) for place in places]
     turbosci.install()
     turbosci.install()
+    changed = sum(any(old[k] is not v for k, v in vars(place).items() if k in old) for old, place in zip(before, places))
     turbosci.uninstall()
-    assert before == (ndi._filters._nd_image, distance.cdist, special.seterr) and not turbosci.installed()
+    assert changed == len(places) and not turbosci.installed()
+    for old, place in zip(before, places):
+        now = vars(place)
+        assert old.keys() == now.keys() and all(old[k] is now[k] for k in old), place
 
 
 def splits(monkeypatch, module, f):
@@ -167,7 +544,21 @@ def splits(monkeypatch, module, f):
     return sum(done)
 
 
+WIDE = np.tile(X, (2, 1))
+SPOTS = np.random.default_rng(9).random((70_001, 3))
+LEFT = {"map_line", "affine_line", "map_out", "affine_0", "shift_half", "affine_plane", "map_wide", "geometric", "bad_order", "bad_matrix", "bad_spots", "affine_nan", "affine_same", "shift_all"}
 FAST = {
+    **{f"warp {n}": (lambda n: lambda: WARPS[n](WIDE, "mirror"))(n) for n in WARPS if n not in LEFT},
+    "warp map_line": lambda: ndi.map_coordinates(X, _spots(X, (70_000,)), order=1),
+    **{f"shape {n}": (lambda n: lambda: SHAPES[n](WIDE, "mirror"))(n) for n in SHAPES if not n.startswith("bad")},
+    **{f"binary {n}": (lambda n: lambda: BINARY[n](WIDE > 0, 0))(n) for n in BINARY if n not in ("three", "until_mask", "fill", "distance", "bad_mask", "empty")},
+    **{f"pdist {m}": (lambda m: lambda: distance.pdist(P, m))(m) for m in turbosci.METRICS},
+    **{f"more {n}": (lambda n: lambda: MORE[n](WIDE, 1))(n) for n in "savgol savgol_wrap resample upfirdn decimate hilbert fftconvolve_axes medfilt2d medfilt2d_wide medfilt mannwhitneyu wilcoxon kruskal".split()},
+    "fft fft": lambda: fft.fft(WIDE, axis=0),
+    **{f"fft {n}": (lambda n: lambda: getattr(fft, n)(WIDE))(n) for n in "ifft rfft irfft hfft ihfft rfft2 rfftn".split()},
+    **{f"fft {n}": (lambda n: lambda: getattr(fft, n)(WIDE + 0j))(n) for n in ("fft2", "fftn")},
+    **{f"kde {n}": (lambda n: lambda: KDES[n](SPOTS[:4000].T))(n) for n in ("one", "two", "weights", "log")},
+    **{n: (lambda n: lambda: INTERPOLATORS[n](SPOTS))(n) for n in "interp1d grid_3 interpn".split()},
     **{n: (lambda n: lambda: FILTERS[n](X, "reflect"))(n) for n in FILTERS if n != "bad"},
     **{m: (lambda m: lambda: distance.cdist(A, B, m))(m) for m in turbosci.METRICS},
     **{n: (lambda n: lambda: SIGNALS[n](X, 1))(n) for n in SIGNALS if n not in ("lfilter_state", "filtfilt_pad", "rank_flat")},
@@ -176,11 +567,53 @@ FAST = {
 
 @pytest.mark.parametrize("name", sorted(FAST))
 def test_is_split(name, monkeypatch):
+    monkeypatch.undo()  # the sizes in use
     turbosci.install()
     assert splits(monkeypatch, turbosci, FAST[name]) >= 1
 
 
+@pytest.mark.parametrize("name", sorted(LEFT - {"geometric", "bad_order", "bad_matrix", "bad_spots", "affine_nan", "affine_same"}))
+def test_warp_is_split(name, monkeypatch):
+    turbosci.install()
+    x = X.reshape(-1)[:240_000].reshape(600, 400)
+    assert (splits(monkeypatch, turbosci, lambda: WARPS[name](x, "mirror")) >= 1) == (name != "affine_line")
+
+
+def test_small_is_left(monkeypatch):
+    monkeypatch.undo()
+    turbosci.install()
+    x = X[:200, :200]
+    calls = [lambda f=f: f(x, "mirror") for f in (*FILTERS.values(), *SHAPES.values()) if f not in (FILTERS["bad"], SHAPES["bad_origin"], SHAPES["bad_shape"])]
+    calls += [lambda: distance.pdist(x[:, :5]), lambda: distance.cdist(x[:, :5], x[:, 5:10]), lambda: fft.fft2(x), lambda: signal.lfilter([1.0], [1.0, 0.1], x)]
+    calls += [lambda: _kde(1)(x[0]), lambda: stats.rankdata(x, axis=1), lambda: ndi.zoom(x[:90, :90], 1.1)]
+    assert not any(splits(monkeypatch, turbosci, f) for f in calls)
+
+
+def test_tree_has_workers():
+    seen = []
+
+    class Tree(KDTree):
+        pass
+
+    def spy(self, x, *args, **kwargs):
+        seen.append(kwargs.get("workers"))
+
+    original = KDTree.query, KDTree.query_ball_point
+    try:
+        KDTree.query = KDTree.query_ball_point = spy
+        turbosci.install()
+        tree = Tree(SPOTS[:100])
+        for f in (tree.query, tree.query_ball_point):
+            f(SPOTS, 1)
+            f(SPOTS, 1, workers=1)
+            f(SPOTS[:9], 1)
+        assert seen == [4, 1, None] * 2
+    finally:
+        turbosci.uninstall()
+        KDTree.query, KDTree.query_ball_point = original
+
+
 def test_special_is_replaced():
     for name, grain in turbosci.SPECIAL.items():
-        assert turbosci.parallelize(getattr(special, name), grain), name
-        assert turbosci.restore(getattr(special, name)), name
+        assert turbosci.special.parallelize(getattr(special, name), grain), name
+        assert turbosci.special.restore(getattr(special, name)), name

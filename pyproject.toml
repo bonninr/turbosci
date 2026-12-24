@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "turbosci"
+version = "0.1.0"
+description = "Runs scipy on all cores, with the same results"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["scipy>=1.18,<1.19", "turbonum>=0.1.0"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/turbosci"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

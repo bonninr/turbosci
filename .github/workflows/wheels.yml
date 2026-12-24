@@ -39,8 +39,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.repository_owner }}/turbonum
-          # Only needed while that repository is private: a token that may read it.
-          token: ${{ secrets.TURBONUM_TOKEN || github.token }}
+          # Only needed while that repository is private: a key that may read it.
+          ssh-key: ${{ secrets.TURBONUM_KEY }}
           path: .turbonum
           persist-credentials: false
       # scipy and the C library pick their loops by processor, and the runners differ.

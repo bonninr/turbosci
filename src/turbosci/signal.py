@@ -244,7 +244,7 @@ class _Fft(Module):
         return min(threads(), _workers())
 
     def shares_lines(self) -> bool:
-        return self.most_workers() > 1 and trusted("workers", self._workers_agree)
+        return self.most_workers() > 1 and trusted(f"workers {_workers()}", self._workers_agree)
 
     def _workers_agree(self):
         """Lines shared among the workers of scipy's C code against one."""

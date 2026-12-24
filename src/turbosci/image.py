@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import itertools
 import threading
+from fractions import Fraction
 
 import numpy as np
 import scipy.ndimage
@@ -282,20 +283,37 @@ class _Image(Module):
                 ranges = [] if np.may_share_memory(coordinates, output) else split.bounds(output.shape[axis])
             else:
 
-                def job(lo, hi):
-                    for row in range(lo, hi):
-                        function(input, None, None, matrix, shift + row * matrix[:, 0], output[row : row + 1], order, mode, cval, *after)
-
                 # A place is shift + row * matrix[:, 0] + column * matrix[:, 1]
                 # and so on, summed in this order, so the first two terms can
                 # stand for a row. A row has to be worth a call.
-                fits = matrix.shape == (input.ndim, output.ndim) and shift.shape == (input.ndim,)
+                def job(lo, hi):
+                    for row, start in zip(range(lo, hi), _starts(matrix, shift, range(lo, hi), once)):
+                        function(input, None, None, matrix, start, output[row : row + 1], order, mode, cval, *after)
+
+                once = self._rounds_once()
+                fits = once is not None and matrix.shape == (input.ndim, output.ndim) and shift.shape == (input.ndim,)
                 fits = fits and plain(input) and input.flags.aligned and output.size >= MIN_ROW * len(output)
                 fits = fits and np.isfinite(matrix).all() and np.isfinite(shift).all()
                 ranges = split.bounds(len(output)) if fits else []
             if split.pieces(job, ranges) is not None:
                 return None
         return function(input, mapping, coordinates, matrix, shift, output, order, mode, cval, *after)
+
+    def _rounds_once(self):
+        """Whether scipy was compiled to round a * b + c once, in the places of
+        a transform; None if neither way gives its bits."""
+        turn, move = np.array([[0.8, 0.3], [-0.2, 0.9]]), np.array([3.1, 4.7])
+
+        def agrees(once):
+            x = np.random.default_rng(0).normal(size=(90, 80))
+            whole, rows = np.empty((2, 70, 41))
+            run = lambda start, out: self._original.geometric_transform(x, None, None, turn, start, out, 1, _CONSTANT, 0.5, 0, None, None)
+            run(move, whole)
+            for row, start in enumerate(_starts(turn, move, range(len(rows)), once)):
+                run(start, rows[row : row + 1])
+            return whole.tobytes() == rows.tobytes()
+
+        return next((once for once in (False, True) if trusted(f"rows, once {once}", lambda: agrees(once))), None)
 
     def _transform_agrees(self):
         turn, move = np.array([[0.8, 0.3], [-0.2, 0.9]]), np.array([3.1, 4.7])
@@ -363,6 +381,14 @@ class _Support(Module):
         if not complex_output and plain(input) and input.size >= MIN_ITEMS and (output is None or output is np.float64 or output is np.float32):
             return np.empty(input.shape if shape is None else shape, dtype=input.dtype if output is None else output)
         return self._original._get_output(output, input, shape, complex_output)
+
+
+def _starts(matrix, shift, rows, once):
+    """shift + row * matrix[:, 0] for each row, rounded once or twice."""
+    if not once:
+        return [shift + row * matrix[:, 0] for row in rows]
+    terms = [(Fraction(a), Fraction(b)) for a, b in zip(matrix[:, 0].tolist(), shift.tolist())]
+    return [np.array([float(row * a + b) for a, b in terms]) for row in rows]
 
 
 def _exact(start, ranges) -> bool:

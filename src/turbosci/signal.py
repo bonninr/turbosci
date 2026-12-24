@@ -1,15 +1,21 @@
 """Filters over channels, and Fourier transforms."""
 from __future__ import annotations
 
+import functools
+import os
+
 import numpy as np
+import scipy.fft
+import scipy.fft._duccfft as _duccfft
 import scipy.fft._duccfft.basic as _fft
+import scipy.fft._duccfft.helper as _fft_helper
 import scipy.signal
 import scipy.signal._signaltools as _signaltools
 import scipy.signal._upfirdn as _upfirdn
 from turbonum import split, threads
 
 from . import _core
-from ._common import MIN_ITEMS, Module, other_axis, patch, plain, put, rows, spread, trusted
+from ._common import MIN_ITEMS, Module, filled, in_order, other_axis, patch, plain, put, rows, spread, trusted
 
 LANES = 16
 # The most terms of a recursion in our own loop.
@@ -210,6 +216,19 @@ class _Fft(Module):
     groups. Arrays with more axes are grouped in another way."""
 
     def _lines(self, function, input, axis, output, *after):
+        n, most = input.shape[1 - axis], min(threads(), _workers())
+        if most > 1 and trusted("workers", self._workers_agree):
+            # Every worker gets the same number of whole groups. The groups
+            # left over go to fewer of them, and the last few lines to one.
+            lo = 0
+            while lo < n:
+                groups = (n - lo) // LANES
+                workers = max(min(most, groups), 1)
+                hi = lo + groups // workers * workers * LANES if groups else n
+                part = (slice(None),) * (1 - axis) + (slice(lo, hi),)
+                function(input[part], (axis,), *after, output[part], workers)
+                lo = hi
+            return
 
         def job(lo, hi):
             part = (slice(None),) * (1 - axis) + (slice(lo, hi),)
@@ -217,6 +236,17 @@ class _Fft(Module):
 
         if spread(job, input.shape[1 - axis], LANES) is None:
             function(input, (axis,), *after, output, 1)
+
+    def _workers_agree(self):
+        """Lines shared among the workers of scipy's C code against one."""
+        x = np.random.default_rng(0).normal(size=(LANES * _workers(), 420))
+        for axis, y in ((1, x), (0, x.T)):
+            made = [np.empty(y.shape, complex) for _ in range(2)]
+            for out, workers in zip(made, (1, _workers())):
+                self._original.c2c(y, (axis,), True, 0, out, workers)
+            if made[0].tobytes() != made[1].tobytes():
+                return False
+        return True
 
     def _axes(self, input, axes, norm, workers):
         """The axes from 0 up, or nothing where the call is to stay whole. With
@@ -279,7 +309,94 @@ class _Fft(Module):
         return self._original.c2r(input, axes, length, forward, norm, out, workers)
 
 
+@functools.cache
+def _workers() -> int:
+    """How many threads scipy's C code for Fourier transforms has at most."""
+    try:
+        cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+        wish = os.environ.get("DUCC0_NUM_THREADS", os.environ.get("OMP_NUM_THREADS", "0"))
+        return min(cores, int(wish) or cores)
+    except ValueError:
+        return 1
+
+
+def _large(x, least=MIN_FFT) -> bool:
+    return type(x) is np.ndarray and x.dtype.char in "fdFD" and x.dtype.isnative and x.ndim > 0 and x.size >= least
+
+
+def _fix_shape(original):
+    """Input cut or lengthened with zeros."""
+
+    def wrapper(x, shape, axes):
+        if _large(x):
+            wanted = list(x.shape)
+            for n, axis in zip(shape, axes):
+                wanted[axis] = n
+            if any(n > given for n, given in zip(wanted, x.shape)) and min(wanted) > 0:
+                made = filled(wanted, x)
+                if made is not None:
+                    return made, True
+        return original(x, shape, axes)
+
+    return wrapper
+
+
+def _from_complex(original):
+    """Transforms that make real numbers complex before anything else."""
+
+    def wrapper(x, *args, **kwargs):
+        if _large(x) and x.dtype.kind == "f":
+            made = filled(x.shape, x, np.result_type(x.dtype, "F"))
+            if made is not None:
+                x = made
+        return original(x, *args, **kwargs)
+
+    return wrapper
+
+
+def _copy(original):
+    def wrapper(x, **kwargs):
+        if _large(x) and in_order(x):
+            made = filled(x.shape, x)
+            if made is not None:
+                return made
+        return original(x, **kwargs)
+
+    return wrapper
+
+
+def _hilbert(original):
+    def own(x, N, axis):
+        N = x.shape[axis] if N is None else N
+        found = scipy.fft.fft(x, N, axis=axis)
+        # Past zero twice the positive frequencies, and no negative ones.
+        if not found.flags.c_contiguous or not _core.one_sided(found, axis % x.ndim, (N + 1) // 2, N // 2 + 1):
+            return None
+        return scipy.fft.ifft(found, axis=axis)
+
+    def agrees():
+        x = np.random.default_rng(0).normal(size=(17, 40)) - 1
+        return all(original(x, N, axis).tobytes() == own(x, N, axis).tobytes() for N in (None, 21, 50) for axis in (0, 1, -1))
+
+    def wrapper(x, N=None, axis=-1):
+        if _large(x) and x.dtype.kind == "f" and x.ndim > 1 and (N is None or type(N) is int and N > 0):
+            if type(axis) is int and -x.ndim <= axis < x.ndim and trusted("hilbert", agrees):
+                found = own(x, N, axis)
+                if found is not None:
+                    return found
+        return original(x, N, axis)
+
+    return wrapper
+
+
 def install():
+    for module in (scipy.signal, _signaltools):
+        patch(module, "hilbert", _hilbert)
+    patch(_signaltools, "xp_copy", _copy)
+    patch(_fft, "_fix_shape", _fix_shape)
+    patch(_fft_helper, "_fix_shape", _fix_shape)
+    for name in ("irfft", "hfft", "irfftn", "hfftn"):
+        patch(_duccfft, name, _from_complex)
     for name in ("lfilter", "filtfilt", "sosfilt", "sosfiltfilt"):
         patch(scipy.signal, name, _channels)
         patch(_signaltools, name, _channels)  # as decimate and others call it

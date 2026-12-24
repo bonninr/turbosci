@@ -7,6 +7,8 @@ import threading
 import numpy as np
 from turbonum import split, threads
 
+from . import _core
+
 # Items worth a thread.
 MIN_ITEMS = 1 << 16
 # Items of a block that stays in the cache of one core.
@@ -93,6 +95,17 @@ def rows(function, x, axis, least=1):
 
     done = spread(job, n, min(step, max(1, n // threads())), x.size // MIN_ITEMS, parts=None)
     return None if done is None else made[0]
+
+
+def filled(shape, x, dtype=None):
+    """x in an array of a shape, with zeros where that is larger; or None."""
+    made = np.empty(shape, x.dtype if dtype is None else dtype)
+    return made if _core.fill(made, x) else None
+
+
+def in_order(x) -> bool:
+    """Whether a copy of x has its axes in C order."""
+    return type(x) is np.ndarray and all(a >= b > 0 for a, b in zip(x.strides, (*x.strides[1:], x.itemsize)))
 
 
 _trusted: dict[str, bool] = {}

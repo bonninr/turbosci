@@ -758,6 +758,62 @@ def test_irfft2():
                 check(lambda: fft.irfftn(x, (shape[0], 2 * shape[1] - 1), norm=norm))
 
 
+@pytest.mark.parametrize("workers", [1, 3, 64])
+def test_transform_workers(workers, monkeypatch):
+    """Lines go to workers of scipy's C code, or to threads of our own."""
+    monkeypatch.setattr(turbosci.signal, "_workers", lambda: workers)
+    turbosci.set_threads(24)
+    r = np.random.default_rng(16)
+    for shape in ((1201, 420), (407, 1009), (47, 6000), (6000, 47)):
+        x = r.normal(size=shape)
+        for axis in (0, 1):
+            check(lambda: (fft.fft(x, axis=axis), fft.ifft(x.astype("c8"), axis=axis), fft.rfft(x, axis=axis), fft.irfft(x + 0j, axis=axis)))
+        check(lambda: (fft.fft2(x + 0j), fft.rfft2(x), fft.irfft2(x + 0j, norm="ortho")))
+
+
+def _apart(x):
+    """The same numbers with gaps between them."""
+    held = np.zeros([2 * n for n in x.shape], x.dtype)
+    held[(slice(None, None, 2),) * x.ndim] = x
+    return held[(slice(None, None, 2),) * x.ndim]
+
+
+@pytest.mark.parametrize("dtype", ["f4", "f8", "c8", "c16"])
+@np.errstate(all="ignore")
+def test_own_fill(dtype, way):
+    r = np.random.default_rng(17)
+    turbosci.install()
+    for shape in ((9001,), (70, 81), (5, 6, 7), (2, 9000), (1, 1)):
+        x = np.where(r.random(shape) < 0.1, r.choice(EDGES, shape), r.normal(size=shape)).astype(dtype)
+        for given in (x, np.asfortranarray(x), _apart(x), x[::-1]):
+            for wanted in (shape, tuple(n + 5 for n in shape), tuple(max(n - 3, 1) for n in shape), (shape[0] + 9000, *shape[1:])):
+                expected = np.zeros(wanted, dtype)
+                both = tuple(slice(0, min(n, m)) for n, m in zip(shape, wanted))
+                expected[both] = given[both]
+                assert turbosci._common.filled(wanted, given).tobytes() == expected.tobytes()
+            if x.dtype.kind == "f":
+                found = turbosci._common.filled(shape, given, np.result_type(x.dtype, "F"))
+                assert found.tobytes() == (given + 0j).tobytes()
+    assert turbosci._common.filled((3, 3), np.zeros((3, 3), int)) is None
+    assert turbosci._common.filled((3, 3), np.zeros((3, 3), ">f8")) is None
+
+
+@pytest.mark.parametrize("dtype", ["c8", "c16"])
+@np.errstate(all="ignore")
+def test_own_one_sided(dtype):
+    r = np.random.default_rng(18)
+    for shape in ((301, 402), (40, 21, 31), (2, 9001), (1, 5), (5, 1)):
+        x = (r.choice([*EDGES, 0.3, -7.0], shape) + 1j * r.choice([*EDGES, 0.3, -7.0], shape)).astype(dtype)
+        for axis, n in enumerate(shape):
+            expected, found = np.moveaxis(x.copy(), axis, -1), x.copy()
+            with np.errstate(all="ignore"):
+                expected[..., 1 : (n + 1) // 2] *= 2.0
+            expected[..., n // 2 + 1 :] = 0.0
+            expected = np.ascontiguousarray(np.moveaxis(expected, -1, axis))
+            assert turbosci._core.one_sided(found, axis, (n + 1) // 2, n // 2 + 1)
+            assert np.array_equal(found, expected, equal_nan=True) and np.array_equal(np.signbit(found.real[found == found]), np.signbit(expected.real[found == found]))
+
+
 def test_uninstall():
     places = [scipy.fft._duccfft.basic, scipy.signal, scipy.signal._signaltools, scipy.signal._upfirdn, scipy.stats, scipy.special]
     places += [getattr(ndi, name) for name in ("_filters", "_interpolation", "_morphology")]
@@ -801,6 +857,13 @@ def owned(monkeypatch, f):
 
         return wrapper
 
+    class Transforms:  # those that scipy's C code shares among workers
+        def __getattr__(self, name):
+            function = getattr(plain, name)
+            return lambda *args: done.append(args[-1] > 1) or function(*args)
+
+    plain = scipy.fft._duccfft.basic.pfft._original
+    monkeypatch.setattr(scipy.fft._duccfft.basic.pfft, "_original", Transforms())
     erosion, density = turbosci._core.image_erosion, turbosci._core.density
     for name in dir(turbosci._core):
         if name.startswith(("image_", "line_", "lines_")) and name != "image_loops" or name == "density":

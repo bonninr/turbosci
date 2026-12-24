@@ -6,6 +6,7 @@
 #include "image_loops.h"
 #include "lines.h"
 #include "pool.h"
+#include "steps.h"
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -337,6 +338,7 @@ PYBIND11_MODULE(_core, m) {
   if (turbosci::lent->version < turbo::Api::kVersion) throw py::import_error("turbosci needs a newer turbonum");
   turbosci::add_image(m);
   turbosci::add_lines(m);
+  turbosci::add_steps(m);
   m.def("distances", &distances, py::arg("metric"), py::arg("a"), py::arg("b"), py::arg("out").noconvert(), py::arg("lo"), py::arg("hi"));
   m.def("linear", &linear, py::arg("values"), py::arg("grid"), py::arg("places"), py::arg("strict"), py::arg("fill"),
         py::arg("out").noconvert(), py::arg("lo"), py::arg("hi"));

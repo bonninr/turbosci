@@ -694,6 +694,9 @@ WAYS = {
     "correlate1d": lambda x, m: tuple(ndi.correlate1d(x, w, a, mode=m, cval=0.5, origin=o) for a in range(x.ndim) for w, o in (([1, 2, 1], 0), ([-1, 0, 1], 1), ([0.1, 3, 2, 5], -1), (np.arange(17.0), 8))),
     "uniform1d": lambda x, m: tuple(ndi.uniform_filter1d(x, n, a, mode=m, cval=0.1, origin=o) for a in range(x.ndim) for n, o in ((1, 0), (2, -1), (9, 3), (41, 0))),
     "extreme1d": lambda x, m: tuple(f(x, n, a, mode=m, cval=0.1, origin=o) for f in (ndi.minimum_filter1d, ndi.maximum_filter1d) for a in range(x.ndim) for n, o in ((2, 0), (3, 1), (9, -4), (16, 0), (41, 7))),
+    "both": lambda x, m: (ndi.sobel(x, 0, mode=m), ndi.sobel(x, 1, mode=m), ndi.prewitt(x, 0, mode=m), ndi.gaussian_filter(x, (1, 2, 3)[: x.ndim], order=(1, 0, 2)[: x.ndim], mode=m, cval=0.3)),
+    "both_modes": lambda x, m: (ndi.gaussian_filter(x, 1, mode=[m] + ["constant"] * (x.ndim - 1), cval=2), ndi.maximum_filter(x, (3, 9, 2)[: x.ndim], mode=["wrap"] * (x.ndim - 1) + [m]), ndi.minimum_filter(x, (12, 3, 2)[: x.ndim], mode=m, origin=1)),
+    "both_into": lambda x, m: (_out(ndi.gaussian_filter, x, 1, mode=m), _same(ndi.gaussian_filter, x, 1, mode=m), _same(ndi.sobel, x, mode=m), _same(ndi.maximum_filter, x, 5, mode=m), ndi.gaussian_filter(x, 1, output=np.float32, mode=m)),
     "gaussians": lambda x, m: tuple(ndi.gaussian_filter(x, s, mode=m) for s in (0.3, 3, 9)),
     "spline": lambda x, m: tuple(ndi.spline_filter1d(x, k, a, output=t, mode=m) for k in (2, 3, 4, 5) for a in range(x.ndim) for t in ("f8", "f4")),
     "rank": lambda x, m: tuple(ndi.rank_filter(x, k, size=n, mode=m, cval=-0.0) for k, n in ((0, 2), (2, 2), (4, 3), (-1, 3))),
@@ -722,10 +725,25 @@ def test_image_loops(name, data, mode, way):
     check(lambda: WAYS[name](FLOATS[data], mode))
 
 
+def test_first_filter_is_not_lost():
+    """Where the second of two filters fails, the first one has been at work."""
+
+    def f():
+        x, out = X[:90, :90].copy(), np.zeros((90, 90))
+        try:
+            ndi.gaussian_filter(x, 1, mode=["reflect", "nope"], output=out)
+        except RuntimeError as error:
+            return out, repr(error)
+
+    check(f)
+    turbosci.install()
+    assert turbosci.image._waiting.filter is None
+
+
 def test_large():
     """Sizes at which results go past the caches of any processor."""
     x = np.random.default_rng(3).normal(size=(2100, 2300))
-    for f in (lambda: ndi.gaussian_filter(x, 1), lambda: ndi.median_filter(x, 3), lambda: ndi.zoom(x, 1.1, order=1), lambda: signal.sosfiltfilt(SOS, x), lambda: signal.lfilter([1], [1, 0.5], x), lambda: signal.resample_poly(x, 3, 2, axis=1), lambda: stats.rankdata(x, axis=1)):
+    for f in (lambda: ndi.gaussian_filter(x, 1), lambda: ndi.sobel(x), lambda: ndi.maximum_filter(x, 5), lambda: ndi.median_filter(x, 3), lambda: ndi.zoom(x, 1.1, order=1), lambda: signal.sosfiltfilt(SOS, x), lambda: signal.lfilter([1], [1, 0.5], x), lambda: signal.resample_poly(x, 3, 2, axis=1), lambda: stats.rankdata(x, axis=1)):
         check(f)
 
 

@@ -13,6 +13,8 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <string>
+#include <tuple>
 #include <vector>
 
 #include "arrays.h"
@@ -128,8 +130,88 @@ class Along {
     return !nan_;
   }
 
+  // This filter along the first axis of a matrix and `next` along the second,
+  // in one go: a row is still in the first cache when its turn comes again.
+  bool run_with(const Along& next, T* out) {
+    if (f_.kind == Kind::uniform || next.f_.kind == Kind::uniform || ordered() != next.ordered()) return false;
+    if (ordered() && (f_.size > kFewTaps || std::isnan(f_.value) || std::isnan(next.f_.value))) return false;
+    const i64 width = inner_, length = next.f_.before + width + next.f_.after;
+    const bool past = goes_past(2 * n_ * width * static_cast<i64>(sizeof(T)));
+    ranges(n_, parts(n_, n_ * width), [&](i64 lo, i64 hi) {
+      const std::vector<T> outside(static_cast<std::size_t>(width), value_);
+      const auto line = room<T>(length);
+      const RowOut<T> made(width, past);
+      std::vector<const T*> rows(static_cast<std::size_t>(f_.size)), taps = next.taps(line.get());
+      for (i64 r = lo; r < hi; ++r) {
+        if (ordered() && of<T>().has_nan(x_ + r * width, width)) nan_ = true;
+        if (nan_) return;
+        for (i64 k = 0; k < f_.size; ++k) {
+          const i64 from = reached(r + k - f_.before, n_, f_.mode);
+          rows[static_cast<std::size_t>(k)] = from < 0 ? outside.data() : x_ + from * width;
+        }
+        T* first = line.get() + next.f_.before;
+        if (ordered()) of<T>().window(rows.data(), f_.size, highest(), width, first);
+        else correlate(rows.data(), width, first);
+        next.extend(line.get());
+        T* to = made.at(out + r * width);
+        if (!next.ordered()) next.correlate(taps.data(), width, to);
+        else if (next.f_.size <= kFewTaps) of<T>().window(taps.data(), next.f_.size, next.highest(), width, to);
+        else next.windows(line.get(), 1, width, to);
+        made.done(out + r * width);
+      }
+    });
+    return !nan_;
+  }
+
+  // This filter along the second axis and `next` along the first: it needs a
+  // few rows of this one at a time.
+  bool run_before(const Along& next, T* out) {
+    if (f_.kind != Kind::correlate || next.f_.kind != Kind::correlate) return false;
+    const i64 rows = outer_, width = n_, slots = next.f_.size + 1;
+    const bool past = goes_past(2 * rows * width * static_cast<i64>(sizeof(T)));
+    ranges(rows, parts(rows, rows * width), [&](i64 lo, i64 hi) {
+      const std::vector<T> outside(static_cast<std::size_t>(width), next.value_);
+      const auto line = room<T>(f_.before + width + f_.after), held = room<T>(slots * width);
+      const RowOut<T> made(width, past);
+      const auto taps = this->taps(line.get());
+      std::vector<const T*> found(static_cast<std::size_t>(next.f_.size));
+      std::vector<i64> of_slot(static_cast<std::size_t>(slots), -1), used(static_cast<std::size_t>(slots), 0);
+      const auto row = [&](i64 number, i64 now) {
+        std::size_t oldest = 0;
+        for (std::size_t s = 0; s < used.size(); ++s) {
+          if (of_slot[s] == number) {
+            used[s] = now;
+            return held.get() + static_cast<i64>(s) * width;
+          }
+          if (used[s] < used[oldest]) oldest = s;
+        }
+        T* to = held.get() + static_cast<i64>(oldest) * width;
+        std::memcpy(line.get() + f_.before, x_ + number * width, static_cast<std::size_t>(width) * sizeof(T));
+        extend(line.get());
+        correlate(taps.data(), width, to);
+        of_slot[oldest] = number;
+        used[oldest] = now;
+        return to;
+      };
+      for (i64 r = lo; r < hi; ++r) {
+        for (i64 k = 0; k < next.f_.size; ++k) {
+          const i64 from = reached(r + k - next.f_.before, rows, next.f_.mode);
+          found[static_cast<std::size_t>(k)] = from < 0 ? outside.data() : row(from, r - lo + 1);
+        }
+        next.correlate(found.data(), width, made.at(out + r * width));
+        made.done(out + r * width);
+      }
+    });
+    return true;
+  }
+
  private:
   bool highest() const { return f_.kind == Kind::high; }
+  std::vector<const T*> taps(const T* line) const {
+    std::vector<const T*> all(static_cast<std::size_t>(f_.size));
+    for (i64 k = 0; k < f_.size; ++k) all[static_cast<std::size_t>(k)] = line + k;
+    return all;
+  }
   bool ordered() const { return f_.kind == Kind::low || f_.kind == Kind::high; }
 
   bool any_nan() const {
@@ -346,19 +428,23 @@ bool overlap(const py::array& x, const py::array& y) {
   return a < b + static_cast<std::size_t>(y.nbytes()) && b < a + static_cast<std::size_t>(x.nbytes());
 }
 
-bool filter1d(const std::string& kind, const py::array& x, const py::object& weights, i64 size, int axis, py::array& out, int mode,
-              double value, i64 origin) {
-  if (!alike(x, out) || axis < 0 || axis >= x.ndim() || mode < 0 || mode > kGridConstant) return false;
-  if (overlap(x, out) && x.data() != out.data()) return false;
-  Line f{};
+// A filter as Python gives it: kind, weights or None, size, mode, value
+// outside, origin.
+using Given = std::tuple<std::string, py::object, i64, int, double, i64>;
+
+// False for filters that are left to scipy. `kept` holds the weights.
+bool read_filter(const Given& given, py::array_t<double, py::array::c_style>& kept, Line& f) {
+  const auto& [kind, weights, size, mode, value, origin] = given;
+  if (mode < 0 || mode > kGridConstant) return false;
+  f = Line{};
   f.kind = kind == "correlate" ? Kind::correlate : kind == "uniform" ? Kind::uniform : kind == "minimum" ? Kind::low : Kind::high;
-  py::array_t<double, py::array::c_style> w;
+  f.size = size;
   if (f.kind == Kind::correlate) {
-    w = weights.cast<py::array_t<double, py::array::c_style>>();
-    size = w.size();
-    f.weights = w.data();
-    const i64 half = size / 2;
-    if (size & 1) {
+    kept = weights.cast<py::array_t<double, py::array::c_style>>();
+    f.size = kept.size();
+    f.weights = kept.data();
+    const i64 half = f.size / 2;
+    if (f.size & 1) {
       const auto pairs = [&](double sign) {
         for (i64 i = 1; i <= half; ++i)
           if (std::fabs(f.weights[half + i] - sign * f.weights[half - i]) > std::numeric_limits<double>::epsilon()) return false;
@@ -367,21 +453,53 @@ bool filter1d(const std::string& kind, const py::array& x, const py::object& wei
       f.symmetric = pairs(1.0) ? 1 : pairs(-1.0) ? -1 : 0;
     }
   }
-  if (size < 1) return false;
-  f.size = size;
-  f.before = size / 2 + origin;
-  f.after = size - size / 2 - 1 - origin;
+  if (f.size < 1) return false;
+  f.before = f.size / 2 + origin;
+  f.after = f.size - f.size / 2 - 1 - origin;
   f.mode = mode;
   f.value = value;
-  if (f.before < 0 || f.after < 0) return false;
+  return f.before >= 0 && f.after >= 0;
+}
+
+// Whether the value outside is the same number in the type of the image.
+template <class T>
+bool fits(const Line& f) {
+  return (f.mode != kConstant && f.mode != kGridConstant) || static_cast<double>(static_cast<T>(f.value)) == f.value;
+}
+
+bool filter1d(const py::array& x, const Given& given, int axis, py::array& out) {
+  if (!alike(x, out) || axis < 0 || axis >= x.ndim()) return false;
+  if (overlap(x, out) && x.data() != out.data()) return false;
+  py::array_t<double, py::array::c_style> kept;
+  Line f;
+  if (!read_filter(given, kept, f)) return false;
   const Shape s(x, axis);
   return typed(x, out, [&](auto zero) {
     using T = decltype(zero);
-    if ((mode == kConstant || mode == kGridConstant) && static_cast<double>(static_cast<T>(value)) != value) return false;
+    if (!fits<T>(f)) return false;
     const auto* from = static_cast<const T*>(x.data());
     auto* to = static_cast<T*>(out.mutable_data());
     py::gil_scoped_release nogil;
     return Along<T>(f, from, to, s.outer, s.n, s.inner).run();
+  });
+}
+
+// Two filters of a matrix: the first one along `axis`, the second along the
+// other axis.
+bool filter_both(const py::array& x, const Given& first, int axis, const Given& second, py::array& out) {
+  if (!alike(x, out) || x.ndim() != 2 || overlap(x, out)) return false;
+  py::array_t<double, py::array::c_style> kept, kept_too;
+  Line f, g;
+  if (!read_filter(first, kept, f) || !read_filter(second, kept_too, g)) return false;
+  return typed(x, out, [&](auto zero) {
+    using T = decltype(zero);
+    if (!fits<T>(f) || !fits<T>(g)) return false;
+    const auto* from = static_cast<const T*>(x.data());
+    auto* to = static_cast<T*>(out.mutable_data());
+    const i64 n = x.shape(0), width = x.shape(1);
+    py::gil_scoped_release nogil;
+    if (axis == 0) return Along<T>(f, from, to, 1, n, width).run_with(Along<T>(g, nullptr, to, n, width, 1), to);
+    return Along<T>(f, from, to, n, width, 1).run_before(Along<T>(g, nullptr, to, 1, n, width), to);
   });
 }
 
@@ -1093,6 +1211,7 @@ bool zoom(const py::array& x, const py::object& zooms, const py::object& shifts,
 
 void add_image(py::module_& m) {
   m.def("image_filter1d", &filter1d);
+  m.def("image_filter_both", &filter_both);
   m.def("image_spline1d", &spline1d);
   m.def("image_correlate", &correlate);
   m.def("image_extreme", &extreme);

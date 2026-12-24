@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import itertools
+import threading
 
 import numpy as np
+import scipy.ndimage
 import scipy.ndimage._filters as _filters
 import scipy.ndimage._interpolation as _interpolation
 import scipy.ndimage._morphology as _morphology
 from turbonum import split, threads
 
 from . import _core
-from ._common import MIN_ITEMS, Module, plain, put, spread, trusted
+from ._common import MIN_ITEMS, Module, patch, plain, put, spread, trusted
 
 # Items times what is read for each of them.
 MIN_READS = 1 << 20
@@ -50,12 +52,20 @@ def _agrees(run, *settings) -> bool:
     return True
 
 
+# In a thread: None, or () while a filter may wait for the next one, or that filter.
+_waiting = threading.local()
+
+
 class _Image(Module):
     """scipy's C module. Its functions write into an array they are given."""
 
     def _alone(self, name, kind, given, x, axis, output, mode, value, origin, *last):
         """A filter along one axis with our own loops. False if left undone."""
+        waiting = getattr(_waiting, "filter", None)
+        if waiting:
+            _waiting.filter = ()
         if not _own(x) or type(output) is not np.ndarray or output.dtype != x.dtype:
+            self._catch_up(waiting)
             return False
         function = getattr(self._original, name)
 
@@ -66,11 +76,46 @@ class _Image(Module):
                 given += {5: given, 3: -given}.get(size, 0 * given)[::-1]
             out = np.empty_like(x)
             if own:
-                return out if _own_line(kind, given, x, axis, out, mode, 0.5, 0) else None
+                return out if _core.image_filter1d(x, _given(kind, given, mode, 0.5, 0), axis, out) else None
             function(x, given, axis, out, mode, 0.5, 0, *last)
             return out
 
-        return trusted(f"{name} {kind}", lambda: _agrees(run, (3, 4, 5, 11), (0, 1), (2, 4))) and _own_line(kind, given, x, axis, output, mode, value, origin)
+        if not trusted(f"{name} {kind}", lambda: _agrees(run, (3, 4, 5, 11), (0, 1), (2, 4))):
+            self._catch_up(waiting)
+            return False
+        step = _given(kind, given, mode, value, origin)
+        if waiting:
+            before, start, made, first, _ = waiting
+            if x is output is made and axis == 1 - first and _core.image_filter_both(start, before, first, step, made):
+                return True
+            self._catch_up(waiting)
+        elif waiting is not None and x.ndim == 2 and axis in (0, 1) and x.shape == output.shape and not np.may_share_memory(x, output):
+            _waiting.filter = step, x, output, axis, (name, given, mode, value, origin, *last)
+            return True
+        return _core.image_filter1d(x, step, axis, output)
+
+    def _catch_up(self, waiting):
+        """The first of two filters after all, on its own."""
+        if waiting:
+            step, x, output, axis, (name, given, *after) = waiting
+            if not _core.image_filter1d(x, step, axis, output):
+                self._lines(getattr(self._original, name), x, (given,), axis, output, after)
+
+    def in_one_go(self, function):
+        """For filters that call one along each axis and do nothing else with
+        the arrays in between: the first one waits for the second."""
+
+        def wrapper(*args, **kwargs):
+            if getattr(_waiting, "filter", None) is not None:
+                return function(*args, **kwargs)
+            _waiting.filter = ()
+            try:
+                return function(*args, **kwargs)
+            finally:
+                waiting, _waiting.filter = _waiting.filter, None
+                self._catch_up(waiting)
+
+        return wrapper
 
     def _lines(self, function, input, before, axis, output, after):
         """A filter along the lines of one axis: other axes can be split."""
@@ -305,17 +350,18 @@ class _Image(Module):
         return function(input, zoom, shift, output, order, mode, cval, *after)
 
 
-def _own_line(kind, given, x, axis, output, mode, value, origin):
+def _given(kind, given, mode, value, origin):
+    """A filter along one axis as csrc/image.cpp reads it."""
     weights, size = (given, 0) if kind == "correlate" else (None, given)
-    return _core.image_filter1d(kind, x, weights, size, axis, output, mode, value, origin)
+    return kind, weights, size, mode, value, origin
 
 
 class _Support(Module):
     """Filters write all of their output, so it need not be cleared first."""
 
     def _get_output(self, output, input, shape=None, complex_output=False):
-        if output is None and not complex_output and plain(input) and input.size >= MIN_ITEMS:
-            return np.empty(input.shape if shape is None else shape, dtype=input.dtype)
+        if not complex_output and plain(input) and input.size >= MIN_ITEMS and (output is None or output is np.float64 or output is np.float32):
+            return np.empty(input.shape if shape is None else shape, dtype=input.dtype if output is None else output)
         return self._original._get_output(output, input, shape, complex_output)
 
 
@@ -343,5 +389,11 @@ def install():
     image = _Image(_filters._nd_image)
     for module in (_filters, _interpolation, _morphology):
         put(module, "_nd_image", image)
+    for name in ("gaussian_filter", "maximum_filter", "minimum_filter", "sobel", "prewitt"):
+        function = getattr(_filters, name)
+        patch(_filters, name, image.in_one_go)
+        for module in (scipy.ndimage, _morphology._filters):
+            if getattr(module, name) is function:
+                put(module, name, getattr(_filters, name))
     for module in (_filters, _interpolation):
         put(module, "_ni_support", _Support(module._ni_support))

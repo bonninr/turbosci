@@ -199,8 +199,8 @@ def _query(own, raises=lambda *args, **kwargs: False):
                 # query(x, k, eps, p, bound, workers), query_ball_point(x, r, p, eps, workers, ...)
                 if len(args) < 4 and "workers" not in kwargs and not raises(self, x, *args, **kwargs):
                     return original(self, x, *args, **kwargs, workers=threads())
-            except (TypeError, ValueError):
-                pass  # scipy says what is wrong
+            except (TypeError, ValueError, RuntimeError):
+                pass  # scipy says what is wrong, or needs no more threads
             return original(self, x, *args, **kwargs)
 
         return wrapper

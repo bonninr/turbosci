@@ -15,7 +15,7 @@ import scipy.signal._upfirdn as _upfirdn
 from turbonum import split, threads
 
 from . import _core, spectra
-from ._common import MIN_ITEMS, Module, filled, in_order, other_axis, patch, plain, put, rows, spread, trusted
+from ._common import MIN_ITEMS, Module, filled, in_order, other_axis, patch, plain, put, rows, spread_onto, trusted
 from .spectra import LANES
 
 # The most terms of a recursion in our own loop.
@@ -226,7 +226,10 @@ class _Fft(Module):
                 workers = max(min(most, groups), 1)
                 hi = lo + groups // workers * workers * LANES if groups else n
                 part = (slice(None),) * (1 - axis) + (slice(lo, hi),)
-                function(input[part], (axis,), *after, output[part], workers)
+                try:
+                    function(input[part], (axis,), *after, output[part], workers)
+                except RuntimeError:  # no threads to be had, before any line was touched
+                    function(input[part], (axis,), *after, output[part], 1)
                 lo = hi
             return
 
@@ -234,7 +237,7 @@ class _Fft(Module):
             part = (slice(None),) * (1 - axis) + (slice(lo, hi),)
             function(input[part], (axis,), *after, output[part], 1)
 
-        if spread(job, input.shape[1 - axis], LANES) is None:
+        if spread_onto(job, input, output, input.shape[1 - axis], LANES) is None:
             function(input, (axis,), *after, output, 1)
 
     def lines(self, name, input, axis, output, *after):

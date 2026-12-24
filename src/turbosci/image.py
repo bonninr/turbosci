@@ -13,7 +13,7 @@ import scipy.ndimage._morphology as _morphology
 from turbonum import split, threads
 
 from . import _core
-from ._common import MIN_ITEMS, Module, patch, plain, put, spread, trusted
+from ._common import MIN_ITEMS, Module, patch, plain, put, spread_onto, trusted
 
 # Items times what is read for each of them.
 MIN_READS = 1 << 20
@@ -138,7 +138,7 @@ class _Image(Module):
             # Input and output may be the same memory, and a failed attempt
             # would leave it half done.
             if not np.may_share_memory(input, output) or _finite_job(input, output):
-                if spread(job, input.shape[other], most=input.size // MIN_ITEMS) is not None:
+                if spread_onto(job, input, output, input.shape[other], most=input.size // MIN_ITEMS) is not None:
                     return None
         return function(input, *before, axis, output, *after)
 

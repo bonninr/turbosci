@@ -75,6 +75,24 @@ def spread(job, n, step=1, most=None, parts=PARTS):
     return share(job, list(zip(cuts, cuts[1:])), most)
 
 
+def spread_onto(job, input, output, n, step=1, most=None):
+    """spread for a job that writes to output. Where that is the input, there
+    is no second try after an error: it is raised."""
+    errors = []
+
+    def noted(lo, hi):
+        try:
+            job(lo, hi)
+        except Exception as error:
+            errors.append(error)
+            raise
+
+    done = spread(noted, n, step, most)
+    if errors and np.may_share_memory(input, output):
+        raise errors[0]
+    return done
+
+
 def rows(function, x, axis, least=1):
     """split.rows for a function that keeps the shape: a block of at least
     `least` rows at a time, so that results are still in the cache when they

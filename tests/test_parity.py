@@ -1,5 +1,8 @@
 """Every accelerated call against scipy itself, bit for bit."""
+import os
 import platform
+import subprocess
+import sys
 import warnings
 
 import numpy as np
@@ -1199,3 +1202,55 @@ def test_special_is_replaced():
     for name, grain in turbosci.SPECIAL.items():
         assert turbosci.special.parallelize(getattr(special, name), grain), name
         assert turbosci.special.restore(getattr(special, name)), name
+
+
+FEW_THREADS = """
+import os, resource, sys, threading
+import numpy as np, scipy.fft as fft, scipy.interpolate as interpolate, scipy.ndimage as ndi, scipy.signal as signal, scipy.spatial as spatial, scipy.special as special
+import turbosci
+turbosci.set_threads(8)
+def results():
+    x = np.random.default_rng(0).normal(size=(700, 600))
+    z, p = x + 1j * x[::-1], x.reshape(-1, 6)
+    return [signal.fftconvolve(x, x[:300, :200]), fft.fft2(x), fft.ifft(z, axis=0), fft.rfft(x, axis=0), fft.fft(z.copy(), axis=0, overwrite_x=True),
+            signal.hilbert(x), ndi.gaussian_filter(x, 2), ndi.median_filter(x, 3), special.ndtr(x), signal.lfilter([1, 2], [1, 0.5], x),
+            spatial.KDTree(p[:3000]).query(p[3000:9000], 3)[0], interpolate.NearestNDInterpolator(p[:3000], p[:3000, 0])(p[3000:9000])]
+expected = results()
+turbosci.install()
+if sys.argv[1] == "fork":
+    results()
+    child = os.fork()
+    if child:
+        sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+else:  # room for less than one more stack; scipy has its own threads by now
+    with open("/proc/self/statm") as file:
+        used = int(file.read().split()[0]) * resource.getpagesize()
+    resource.setrlimit(resource.RLIMIT_AS, (used + (1 << 30) - (1 << 26), -1))
+    try:
+        threading.Thread(target=int).start()
+        sys.exit(77)
+    except RuntimeError:
+        pass
+differ = [k for k, (a, b) in enumerate(zip(expected, results())) if a.tobytes() != b.tobytes()]
+if differ:
+    print("differ:", differ, file=sys.stderr, flush=True)
+os._exit(bool(differ)) if sys.argv[1] == "fork" else sys.exit(bool(differ))
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs its limits")
+@pytest.mark.parametrize("way", ["fork", "none"])
+def test_without_threads(way):
+    """In a process made by fork, and where the system gives no more threads:
+    there is no room left for their stacks of 1 GB."""
+    import resource
+
+    def limit():
+        if way == "none":
+            resource.setrlimit(resource.RLIMIT_STACK, (1 << 30, resource.getrlimit(resource.RLIMIT_STACK)[1]))
+
+    environment = {**os.environ, "OPENBLAS_NUM_THREADS": "1", "PYTHONWARNINGS": "ignore"}
+    done = subprocess.run([sys.executable, "-c", FEW_THREADS, way], env=environment, preexec_fn=limit, capture_output=True, text=True, timeout=120)
+    if done.returncode == 77:
+        pytest.skip("this system gives threads all the same")
+    assert done.returncode == 0, done.stderr[-2000:]

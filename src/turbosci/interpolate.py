@@ -113,7 +113,10 @@ class _Tree:
             found = distance.nearest(self._tree, self._tree.query, x)
             if found is not None:
                 return found
-        return self._tree.query(x, **{"workers": threads(), **options})
+        try:
+            return self._tree.query(x, **{"workers": threads(), **options})
+        except RuntimeError:  # no more threads to be had
+            return self._tree.query(x, **options)
 
 
 def _nearest(original):

@@ -5,6 +5,10 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      python:
+        description: Python versions to build for (cp313, or cp3* for all)
+        default: cp313
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -17,6 +21,7 @@ jobs:
   wheels:
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -24,7 +29,9 @@ jobs:
           - {runner: ubuntu-24.04, platform: manylinux_x86_64}
           - {runner: ubuntu-24.04-arm, platform: manylinux_aarch64}
           - {runner: windows-2022, platform: win_amd64}
+          - {runner: windows-11-arm, platform: win_arm64}
           - {runner: macos-15, platform: macosx_arm64}
+          - {runner: macos-15-intel, platform: macosx_x86_64}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,10 +43,13 @@ jobs:
           token: ${{ secrets.TURBONUM_TOKEN || github.token }}
           path: .turbonum
           persist-credentials: false
+      # scipy and the C library pick their loops by processor, and the runners differ.
+      - if: runner.os == 'Linux'
+        run: lscpu | grep "Model name"; if grep -q avx512f /proc/cpuinfo; then echo "avx512f"; else echo "without avx512f"; fi
       - uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
         env:
           # A pull request gets one Python, a release all of them.
-          CIBW_BUILD: ${{ github.event_name == 'pull_request' && 'cp313' || 'cp3*' }}-${{ matrix.platform }}
+          CIBW_BUILD: ${{ github.event_name == 'pull_request' && 'cp313' || inputs.python || 'cp3*' }}-${{ matrix.platform }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wheels-${{ matrix.platform }}

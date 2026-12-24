@@ -94,7 +94,7 @@ scipy's own code computes many of the values; each thread gets a part of the inp
 - `cdist` and `pdist`: `euclidean`, `sqeuclidean`, `cityblock`, `cosine` and `correlation` of finite numbers;
 - `gaussian_kde`, linear `interp1d`, linear `RegularGridInterpolator` of `float64` values on 3 to 6 axes;
 - `lfilter` along the last axis, `sosfilt`, `upfirdn`, and ranks with their sums;
-- eight special functions, for processors with AVX2 and FMA and the GNU C library;
+- eight special functions, for processors with AVX2 and FMA and glibc 2.29 or later;
 - nearest neighbours and neighbours within a distance for points on two or three axes.
 
 Each of these loops is compared with scipy before its first use. Where a compiler made scipy round in another way, scipy's code runs instead. `NOTICE` names the works whose formulas the loops follow.

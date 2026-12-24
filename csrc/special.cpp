@@ -8,9 +8,14 @@
 #include <array>
 #include <cfenv>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <utility>
+
+#ifdef __GLIBC__
+#include <gnu/libc-version.h>
+#endif
 
 #include <numpy/arrayobject.h>
 #include <numpy/ufuncobject.h>
@@ -26,7 +31,19 @@ SpecialLoop special_neon(const char* name);
 
 namespace {
 
+// glibc states the errors that the loops count on since 2.29. What counts is the
+// library that runs, not the one at hand when this was compiled.
+bool library_is_known() {
+#ifdef __GLIBC__
+  int major = 0, minor = 0;
+  return std::sscanf(gnu_get_libc_version(), "%d.%d", &major, &minor) == 2 && 1000 * major + minor >= 2029;
+#else
+  return false;
+#endif
+}
+
 SpecialLoop special_loop([[maybe_unused]] const char* name) {
+  if (!library_is_known()) return nullptr;
   [[maybe_unused]] const char* wish = std::getenv("TURBOSCI_SIMD");
 #ifdef TURBOSCI_SPECIAL_AVX2
   __builtin_cpu_init();

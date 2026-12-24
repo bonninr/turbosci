@@ -74,7 +74,9 @@ def check(f):
     assert type(expected[0]) is type(found[0])
     for x, y in zip(*(r if isinstance(r, tuple) else (r,) for r in (expected[0], found[0])), strict=True):
         if isinstance(x, np.ndarray) and x.dtype != object:
-            assert x.dtype == y.dtype and x.shape == y.shape and x.tobytes() == y.tobytes()
+            assert x.dtype == y.dtype and x.shape == y.shape
+            alike = x.tobytes() == y.tobytes()  # compared here: pytest would take minutes to show how they differ
+            assert alike, f"{np.sum(x != y)} of {x.size} values differ"
             assert layout(x) == layout(y)
         else:
             assert repr(x) == repr(y)

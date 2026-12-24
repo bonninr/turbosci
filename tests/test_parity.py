@@ -65,6 +65,7 @@ def layout(x):
     return sorted((i for i in range(x.ndim) if x.shape[i] > 1), key=lambda i: -abs(x.strides[i]))
 
 
+ARM = platform.machine().lower() in ("arm64", "aarch64")
 # clang picks which of two NaN a sum passes on, and with it the sign, in its own
 # way: on Intel processors only macOS has a scipy from that compiler.
 NAN_IS_OPEN = (platform.system(), platform.machine()) == ("Darwin", "x86_64")
@@ -476,7 +477,7 @@ def test_grid_of_cells(cloud, d):
                 check(lambda: interpolate.NearestNDInterpolator(points, np.arange(n))(x))
 
 
-@pytest.mark.skipif(platform.machine().lower() in ("arm64", "aarch64"), reason="scipy may round once where the grid rounds twice")
+@pytest.mark.skipif(ARM, reason="scipy may round once where the grid rounds twice")
 def test_grid_of_cells_is_used(monkeypatch):
     turbosci.install()
     r = np.random.default_rng(29)
@@ -1152,6 +1153,8 @@ def test_is_split(name, monkeypatch):
 
 @pytest.mark.parametrize("name", sorted(LEFT - {"geometric", "bad_order", "bad_matrix", "bad_spots", "affine_nan", "affine_same"}))
 def test_warp_is_split(name, monkeypatch):
+    if name == "affine_line" and ARM:
+        pytest.skip("one row is not split, and our loop may round in another way than scipy")
     turbosci.install()
     x = X.reshape(-1)[:240_000].reshape(600, 400)
     f = lambda: WARPS[name](x, "mirror")

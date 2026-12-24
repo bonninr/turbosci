@@ -780,7 +780,7 @@ def test_own_loops_run():
     names += ["correlate1d correlate", "uniform_filter1d uniform", "min_or_max_filter1d minimum", "min_or_max_filter1d maximum", "min_or_max_filter 0", "min_or_max_filter 1"]
     expected = dict.fromkeys([*turbosci.distance.OWN, *names], True)
     if platform.system() == "Darwin":  # its compiler sums the products in another order
-        expected["cosine"] = turbosci._common._trusted["cosine"]
+        expected.update((name, turbosci._common._trusted[name]) for name in ("cosine", "correlation"))
     assert turbosci._common._trusted == expected
 
 

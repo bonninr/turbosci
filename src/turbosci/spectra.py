@@ -6,6 +6,7 @@ As everywhere, scipy's C code gets whole groups of lines, and the lines left
 over at the end in the way it takes them itself."""
 from __future__ import annotations
 
+import itertools
 import threading
 import weakref
 
@@ -61,14 +62,26 @@ def _product(a, b):
     a[...] = a * b
 
 
+def _same_product(a, b, fused) -> bool:
+    expected = a * b
+    return _core.product(a, b, fused) and a.tobytes() == expected.tobytes()
+
+
 def _product_agrees(fused) -> bool:
     r = np.random.default_rng(0)
     for kind in ("D", "F"):
         for n in (1000, 7, 1):
             a, b = (r.normal(size=(2, 30, n)) + 1j * r.normal(size=(2, 30, n))).astype(kind)
             a[3], b[4], a[5] = np.nan, -np.nan, complex(0, -np.nan)
-            expected = a * b
-            if not _core.product(a, b, fused) or a.tobytes() != expected.tobytes():
+            if not _same_product(a, b, fused):
+                return False
+        # Of two NaN, whose sign stays? All cases, each at every place of a row.
+        parts = np.array(list(itertools.product([1.5, np.nan, -np.nan], repeat=4)))
+        for n in (1, 2, 3, 4, 9):
+            at = (np.arange(len(parts))[:, None] + np.arange(n)) % len(parts)
+            a, b = np.empty((2, len(parts), n), kind)
+            a.real, a.imag, b.real, b.imag = np.moveaxis(parts[at], -1, 0)
+            if not _same_product(a, b, fused):
                 return False
     return True
 

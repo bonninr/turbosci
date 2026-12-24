@@ -142,17 +142,34 @@ bool plain_rows(const py::array& x, char kind) {
 
 // a *= b for complex numbers, n of them. numpy rounds the products once or
 // twice, as the processor allows; the caller finds out which.
-template <class T>
-void product_plain(T* a, const T* b, i64 n) {
-  for (i64 i = 0; i < 2 * n; i += 2) {
-    const T re = a[i], im = a[i + 1];
-    a[i] = re * b[i] - im * b[i + 1];
-    a[i + 1] = re * b[i + 1] + im * b[i];
-  }
-}
-
 #if defined(__x86_64__) && defined(__GNUC__)
 #define TURBOSCI_FUSED 1
+// numpy's loops without FMA. Of two NaN a product keeps the first, and a
+// compiler is free to turn it round: hence the instructions by name.
+__attribute__((target("sse3"))) void product_twice(double* a, const double* b, i64 n) {
+  for (i64 i = 0; i < 2 * n; i += 2) {
+    const __m128d x = _mm_loadu_pd(a + i), y = _mm_loadu_pd(b + i);
+    __m128d re = _mm_movedup_pd(x), im = _mm_shuffle_pd(y, y, 1);
+    __asm__("mulpd %1, %0" : "+x"(re) : "x"(y));
+    __asm__("mulpd %1, %0" : "+x"(im) : "x"(_mm_unpackhi_pd(x, x)));
+    _mm_storeu_pd(a + i, _mm_addsub_pd(re, im));
+  }
+}
+__attribute__((target("sse3"))) void product_twice(float* a, const float* b, i64 n) {
+  i64 i = 0;
+  for (; i + 2 <= n; i += 2) {
+    const __m128 x = _mm_loadu_ps(a + 2 * i), y = _mm_loadu_ps(b + 2 * i);
+    __m128 re = _mm_moveldup_ps(x), im = _mm_shuffle_ps(y, y, 0xb1);
+    __asm__("mulps %1, %0" : "+x"(re) : "x"(y));
+    __asm__("mulps %1, %0" : "+x"(im) : "x"(_mm_movehdup_ps(x)));
+    _mm_storeu_ps(a + 2 * i, _mm_addsub_ps(re, im));
+  }
+  if (i < n) {
+    float held[2][4] = {{a[2 * i], a[2 * i + 1]}, {b[2 * i], b[2 * i + 1]}};
+    product_twice(held[0], held[1], 2);
+    a[2 * i] = held[0][0], a[2 * i + 1] = held[0][1];
+  }
+}
 __attribute__((target("avx2,fma"))) void product_fused(double* a, const double* b, i64 n) {
   i64 i = 0;
   for (; i + 2 <= n; i += 2) {
@@ -181,6 +198,15 @@ __attribute__((target("avx2,fma"))) void product_fused(float* a, const float* b,
     std::copy_n(held[0], 2 * (n - i), a + 2 * i);
   }
 }
+#else
+template <class T>
+void product_plain(T* a, const T* b, i64 n) {
+  for (i64 i = 0; i < 2 * n; i += 2) {
+    const T re = a[i], im = a[i + 1];
+    a[i] = re * b[i] - im * b[i + 1];
+    a[i + 1] = re * b[i + 1] + im * b[i];
+  }
+}
 #endif
 
 template <class T>
@@ -198,7 +224,11 @@ void products(T* a, i64 a_step, const T* b, i64 b_step, i64 rows, i64 n, bool fu
         continue;
       }
 #endif
+#ifdef TURBOSCI_FUSED
+      product_twice(x, y, count);
+#else
       product_plain(x, y, count);
+#endif
     }
   });
   (void)fused;

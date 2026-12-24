@@ -122,6 +122,23 @@ def _sosfilt(original):
     return wrapper
 
 
+def _median(image, size):
+    """Medians with zeros past the edges, or None. scipy picks another of the
+    zeros or NaN than ndimage does, so images with either are left to it."""
+    if type(image) is not np.ndarray or image.ndim != 2 or image.dtype.char not in "df" or image.size < MIN_LINES or not image.flags.c_contiguous:
+        return None
+    if size.shape != (2,) or size.min() < 1 or not (size % 2).all() or size.prod() > 64:
+        return None
+    made = np.empty_like(image)
+    done = _core.image_rank(image, int(size.prod()) // 2, np.ones(size, bool), made, 4, 0.0, [0, 0], False)
+    return made if done else None
+
+
+def _median_agrees(function) -> bool:
+    x = np.random.default_rng(0).normal(size=(33, 143))
+    return all(function(y, size).tobytes() == _median(y, size).tobytes() for y in (x, x.astype("f4")) for size in (np.array([3, 3]), np.array([5, 3])))
+
+
 class _Sigtools(Module):
     def _linear_filter(self, b, a, x, axis=-1, *state):
         function = self._original._linear_filter
@@ -135,6 +152,9 @@ class _Sigtools(Module):
     def _medfilt2d(self, image, size):
         """Rows with those around them; past the edges there are zeros."""
         function = self._original._medfilt2d
+        found = _median(image, size)
+        if found is not None and trusted("medfilt2d", lambda: _median_agrees(function)):
+            return found
         if plain(image) and image.ndim == 2 and image.size >= MIN_ITEMS and size.shape == (2,) and size.min() > 0:
             n, reach = len(image), int(size[0]) // 2
             made = np.empty(image.shape, dtype=image.dtype)

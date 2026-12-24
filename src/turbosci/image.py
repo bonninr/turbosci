@@ -1,22 +1,76 @@
 """Filters, interpolation and morphology of scipy.ndimage."""
 from __future__ import annotations
 
+import itertools
+
 import numpy as np
 import scipy.ndimage._filters as _filters
 import scipy.ndimage._interpolation as _interpolation
 import scipy.ndimage._morphology as _morphology
 from turbonum import split, threads
 
-from ._common import MIN_ITEMS, Module, plain, put, spread
+from . import _core
+from ._common import MIN_ITEMS, Module, plain, put, spread, trusted
 
 # Items times what is read for each of them.
 MIN_READS = 1 << 20
 MIN_POINTS = 1 << 18
 MIN_ROW = 1 << 6
+# Items worth the way to our own loops.
+MIN_OWN = 1 << 10
+# Of the splines of each order, as scipy.ndimage has them.
+_POLES = {
+    2: [-0.171572875253809902396622551580603843],
+    3: [-0.267949192431122706472553658494127633],
+    4: [-0.361341225900220177092212841325675255, -0.013725429297339121360331226939128204],
+    5: [-0.430575347099973791851434783493520110, -0.043096288203264653822712376822550182],
+}
+
+
+def _own(x) -> bool:
+    """Whether the loops of csrc/image.cpp may take this array."""
+    return type(x) is np.ndarray and x.size >= MIN_OWN and x.dtype.char in "df" and x.flags.c_contiguous
+
+
+def _one_mode(mode):
+    """The mode of all axes, or None."""
+    if isinstance(mode, (list, tuple)):
+        return mode[0] if mode and all(m == mode[0] for m in mode) else None
+    return mode
+
+
+def _agrees(run, *settings) -> bool:
+    """run(x, own, one of each of the settings) with our loops and scipy's."""
+    x = np.random.default_rng(0).normal(size=(50, 143))
+    for dtype in "df":
+        for chosen in itertools.product(*settings):
+            expected, found = (run(x.astype(dtype), own, *chosen) for own in (False, True))
+            if found is None or expected.dtype != found.dtype or expected.tobytes() != found.tobytes():
+                return False
+    return True
 
 
 class _Image(Module):
     """scipy's C module. Its functions write into an array they are given."""
+
+    def _alone(self, name, kind, given, x, axis, output, mode, value, origin, *last):
+        """A filter along one axis with our own loops. False if left undone."""
+        if not _own(x) or type(output) is not np.ndarray or output.dtype != x.dtype:
+            return False
+        function = getattr(self._original, name)
+
+        def run(x, own, size, axis, mode):
+            given = size
+            if kind == "correlate":
+                given = np.random.default_rng(size).normal(size=size)
+                given += {5: given, 3: -given}.get(size, 0 * given)[::-1]
+            out = np.empty_like(x)
+            if own:
+                return out if _own_line(kind, given, x, axis, out, mode, 0.5, 0) else None
+            function(x, given, axis, out, mode, 0.5, 0, *last)
+            return out
+
+        return trusted(f"{name} {kind}", lambda: _agrees(run, (3, 4, 5, 11), (0, 1), (2, 4))) and _own_line(kind, given, x, axis, output, mode, value, origin)
 
     def _lines(self, function, input, before, axis, output, after):
         """A filter along the lines of one axis: other axes can be split."""
@@ -36,16 +90,52 @@ class _Image(Module):
         return function(input, *before, axis, output, *after)
 
     def correlate1d(self, input, weights, axis, output, *after):
+        if len(after) == 3 and self._alone("correlate1d", "correlate", weights, input, axis, output, *after):
+            return None
         return self._lines(self._original.correlate1d, input, (weights,), axis, output, after)
 
     def uniform_filter1d(self, input, size, axis, output, *after):
+        if len(after) == 3 and self._alone("uniform_filter1d", "uniform", size, input, axis, output, *after):
+            return None
         return self._lines(self._original.uniform_filter1d, input, (size,), axis, output, after)
 
     def min_or_max_filter1d(self, input, size, axis, output, *after):
+        if len(after) == 4 and self._alone("min_or_max_filter1d", "minimum" if after[3] else "maximum", size, input, axis, output, *after):
+            return None
         return self._lines(self._original.min_or_max_filter1d, input, (size,), axis, output, after)
 
     def spline_filter1d(self, input, order, axis, output, mode):
+        if _own(input) and type(output) is np.ndarray and order in _POLES and trusted("spline_filter1d", self._spline_agrees):
+            if _core.image_spline1d(input, _POLES[order], axis, output, mode):
+                return None
         return self._lines(self._original.spline_filter1d, input, (order,), axis, output, (mode,))
+
+    def _spline_agrees(self):
+        def run(x, own, order, axis, mode):
+            out = np.empty(x.shape)
+            if own:
+                return out if _core.image_spline1d(x, _POLES[order], axis, out, mode) else None
+            self._original.spline_filter1d(x, order, axis, out, mode)
+            return out
+
+        return _agrees(run, _POLES, (0, 1), range(7))
+
+    def _around(self, name, input, footprint, output, mode, call):
+        """call(function, x, footprint, output, mode, origins), a filter with a
+        footprint, with our own loop `name`. False if left undone."""
+        mode = _one_mode(mode)
+        if mode is None or not _own(input) or input.ndim < 2 or type(output) is not np.ndarray or type(footprint) is not np.ndarray:
+            return False
+
+        shape = np.random.default_rng(3).normal(size=(3, 4))
+        shape = shape if footprint.dtype.kind == "f" else shape > -0.5
+
+        def run(x, own, mode):
+            out = np.empty_like(x)
+            done = call(own, x, shape, out, mode, [0, 1])
+            return out if done or not own else None
+
+        return trusted(name, lambda: _agrees(run, (2, 4)))
 
     def _rows(self, run, input, footprint, output, mode, least=MIN_READS):
         """run(input rows, output rows, slice of rows) for rows with those
@@ -68,18 +158,45 @@ class _Image(Module):
 
     def rank_filter(self, input, rank, footprint, output, mode, cval, origins):
         function = self._original.rank_filter
+
+        def call(own, x, footprint, out, mode, origins, rank=3, cval=0.5):
+            if own:
+                return _core.image_rank(x, rank, footprint, out, mode, cval, origins, True)
+            return function(x, rank, footprint, out, mode, cval, origins)
+
+        if self._around("rank_filter", input, footprint, output, mode, call):
+            if call(True, input, footprint, output, _one_mode(mode), origins, rank, cval):
+                return None
         run = lambda x, made, _: function(x, rank, footprint, made, mode, cval, origins)
         if not self._rows(run, input, footprint, output, mode, MIN_ITEMS):
             return function(input, rank, footprint, output, mode, cval, origins)
 
     def correlate(self, input, weights, output, mode, cval, origins):
         function = self._original.correlate
+
+        def call(own, x, weights, out, mode, origins, cval=0.5):
+            if own:
+                return _core.image_correlate(x, weights, out, mode, cval, origins)
+            return function(x, weights, out, mode, cval, origins)
+
+        if self._around("correlate", input, weights, output, mode, call):
+            if call(True, input, weights, output, _one_mode(mode), origins, cval):
+                return None
         run = lambda x, made, _: function(x, weights, made, mode, cval, origins)
         if not self._rows(run, input, weights, output, mode):
             return function(input, weights, output, mode, cval, origins)
 
     def min_or_max_filter(self, input, footprint, structure, output, mode, cval, origins, minimum):
         function = self._original.min_or_max_filter
+
+        def call(own, x, footprint, out, mode, origins, structure=None, cval=0.5, minimum=minimum):
+            if own:
+                return _core.image_extreme(x, footprint, structure, out, mode, cval, origins, bool(minimum))
+            return function(x, footprint, structure, out, mode, cval, origins, minimum)
+
+        if self._around(f"min_or_max_filter {minimum}", input, footprint, output, mode, call):
+            if call(True, input, footprint, output, _one_mode(mode), origins, structure, cval):
+                return None
         run = lambda x, made, _: function(x, footprint, structure, made, mode, cval, origins, minimum)
         if not self._rows(run, input, footprint, output, mode):
             return function(input, footprint, structure, output, mode, cval, origins, minimum)
@@ -87,6 +204,10 @@ class _Image(Module):
     def binary_erosion(self, input, structure, mask, output, border, origins, invert, center, coordinates):
         """One pass. Passes that keep a list of changed places are scipy's."""
         function = self._original.binary_erosion
+        if not coordinates and all(type(x) is np.ndarray and x.dtype == bool for x in (input, output)) and input.size >= MIN_OWN:
+            changed = _core.image_erosion(input, structure, mask, output, int(border), list(origins), bool(invert))
+            if changed is not None:
+                return int(changed)
 
         def run(x, made, rows):
             function(x, structure, None if mask is None else mask[rows], made, border, origins, invert, center, 0)
@@ -100,6 +221,11 @@ class _Image(Module):
     def geometric_transform(self, input, mapping, coordinates, matrix, shift, output, order, mode, cval, *after):
         """Every point of the output for itself."""
         function = self._original.geometric_transform
+        if mapping is None and _own(input) and type(output) is np.ndarray and output.size >= MIN_OWN and order in (1, 3) and len(after) == 3:
+            if trusted("geometric_transform", self._transform_agrees):
+                if coordinates is None or type(coordinates) is np.ndarray:
+                    if _core.image_transform(input, matrix, shift, coordinates, output, order, mode, cval, after[0]):
+                        return None
         if mapping is None and output.size * (order + 1) ** input.ndim >= MIN_POINTS and not np.may_share_memory(input, output):
             if coordinates is not None:
                 axis = 0 if len(output) >= 2 * threads() else max(range(output.ndim), key=lambda i: output.shape[i])
@@ -126,10 +252,40 @@ class _Image(Module):
                 return None
         return function(input, mapping, coordinates, matrix, shift, output, order, mode, cval, *after)
 
+    def _transform_agrees(self):
+        turn, move = np.array([[0.8, 0.3], [-0.2, 0.9]]), np.array([3.1, 4.7])
+        spots = np.random.default_rng(1).uniform(-9, 60, (2, 40, 41))
+
+        def run(x, own, order, mode, mapped):
+            out = np.empty((40, 41), x.dtype)
+            given = (None, None, spots) if mapped else (turn, move, None)
+            if own:
+                return out if _core.image_transform(x, *given, out, order, mode, 0.5, 0) else None
+            self._original.geometric_transform(x, None, given[2], given[0], given[1], out, order, mode, 0.5, 0, None, None)
+            return out
+
+        return _agrees(run, (1, 3), range(6), (False, True))
+
+    def _zoom_agrees(self):
+        zoom, shift = np.array([0.83, 1.21]), np.array([-2.3, 1.7])
+
+        def run(x, own, order, mode, grid):
+            out = np.empty((70, 41), x.dtype)
+            if own:
+                return out if _core.image_zoom(x, zoom, shift, out, order, mode, 0.5, 0, grid) else None
+            self._original.zoom_shift(x, zoom, shift, out, order, mode, 0.5, 0, grid)
+            return out
+
+        return _agrees(run, (1, 3), range(6), (False, True))
+
     def zoom_shift(self, input, zoom, shift, output, order, mode, cval, *after):
         """The shift is added to the row number first, so it can stand for the
         rows before a part, along an axis where that sum is exact."""
         function = self._original.zoom_shift
+        if _own(input) and type(output) is np.ndarray and output.size >= MIN_OWN and order in (1, 3) and len(after) == 2:
+            if trusted("zoom_shift", self._zoom_agrees):
+                if _core.image_zoom(input, zoom, shift, output, order, mode, cval, after[0], bool(after[1])):
+                    return None
         if output.size * (order + 1) ** input.ndim >= MIN_POINTS and not np.may_share_memory(input, output) and input.ndim == output.ndim:
             start = np.zeros(output.ndim) if shift is None else shift
             for axis in sorted(range(output.ndim), key=lambda i: output.shape[i] < 2 * threads()):
@@ -147,6 +303,11 @@ class _Image(Module):
                     return None
                 break
         return function(input, zoom, shift, output, order, mode, cval, *after)
+
+
+def _own_line(kind, given, x, axis, output, mode, value, origin):
+    weights, size = (given, 0) if kind == "correlate" else (None, given)
+    return _core.image_filter1d(kind, x, weights, size, axis, output, mode, value, origin)
 
 
 class _Support(Module):

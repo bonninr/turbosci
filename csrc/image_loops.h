@@ -1,0 +1,95 @@
+// The inner loops of the image filters. image_loops.inl holds them once; it is
+// compiled for the baseline of the platform (SSE2, or NEON on ARM64) and, on
+// x86, for SSE4 and AVX2 as well.
+//
+// The arithmetic is that of scipy.ndimage, operation by operation, so the bits
+// are the same. No loop takes memory or calls into the standard library, whose
+// inline functions the linker would share between the versions.
+#pragma once
+
+#include <cstdint>
+
+namespace turbosci {
+
+using i64 = std::int64_t;
+
+enum class Step : int { low, high, both };  // what a comparator keeps
+
+// One comparator of a sorting network: the lower goes to a, the higher to b.
+struct Compare {
+  int a, b;
+  Step keep;
+};
+
+enum class Edge : int { mirror, wrap, reflect };
+
+constexpr i64 kStrip = 64;        // numbers that a rank filter works on at a time
+constexpr int kMostRanked = 64;   // the largest footprint of a rank filter
+constexpr i64 kLanes = 8;         // lines side by side in a recursive filter
+constexpr int kMostAxes = 3;      // of an image that is interpolated
+
+// Where the points of one row of an interpolated image lie.
+struct Places {
+  double start[kMostAxes], step[kMostAxes];  // start + column * step, or
+  const double* at[kMostAxes];               // a number for every point, if not null
+  double pad;                                // added at the end
+};
+
+// Weights along an axis for each of its places: weight[t * count + k] for tap t.
+struct Taps {
+  const i64* first;  // the number of the first tap
+  const double* weight;
+  i64 count;
+};
+
+template <class T>
+struct ImageLoops {
+  // p[k][j] is what tap k of the filter reads for number j of n.
+  // symmetric 1, -1: p[0] is the first of size1 pairs, p[size1] the middle.
+  void (*correlate1d)(const T* const* p, const double* w, i64 size1, i64 size2, int symmetric, i64 n, T* out);
+  // Adds up from 0 in the order of the taps.
+  void (*weighted)(const double* const* p, const double* w, i64 count, i64 n, T* out);
+  // The lowest or highest; of equal ones, the first with `extreme` and the last
+  // with `window`, which takes no NaN.
+  void (*extreme)(const T* const* p, const double* add, i64 count, bool highest, i64 n, T* out);
+  void (*window)(const T* const* p, i64 count, bool highest, i64 n, T* out);
+  // line[i] = best of line[i] and line[i + step], for i from 0.
+  void (*doubled)(T* line, i64 step, bool highest, i64 n);
+  bool (*has_nan)(const T* x, i64 n);
+  bool (*is_odd)(const T* x, i64 n);  // NaN, or a zero with a minus
+  // kStrip numbers of the wanted rank, by a network over p[0 ... count - 1].
+  void (*ranked)(const T* const* p, i64 count, const Compare* steps, i64 many, int from, T* out);
+  // sum[j] += add[j] - drop[j]; out[j] = sum[j] / size
+  void (*moved)(double* sum, const T* add, const T* drop, double size, i64 n, T* out);
+  // kLanes lines of n numbers to one buffer side by side, and back.
+  void (*gather)(const T* const* x, i64 n, double* lines);
+  void (*scatter)(const double* lines, i64 n, T* const* x);
+  // A running mean over `size` numbers of the lines, in place.
+  void (*running)(double* lines, i64 size, i64 n);
+  // Interpolate points lo ... of a row, four at a time, and return the first
+  // that is left: near an edge, or among the last few of n.
+  i64 (*affine)(const T* image, const i64* shape, const i64* step, int axes, int order, const Places&, i64 lo, i64 n, T* out);
+  // The taps on the axes before the last are the same for the whole row: `rows`
+  // of them, at row[r], with a weight for each axis.
+  i64 (*zoomed)(const T* image, i64 length, int axes, int order, const i64* row, const double* row_weight, i64 rows,
+                const Taps&, i64 lo, i64 n, T* out);
+};
+
+struct Loops {
+  ImageLoops<double> d;
+  ImageLoops<float> f;
+  // out[j] = whether all (any) of p[k][j] are 1; returns whether out differs from `is`.
+  // Where `mask` is not null and 0, out is `is`.
+  bool (*bytes)(const std::uint8_t* const* p, i64 count, bool any, const std::uint8_t* is, const std::uint8_t* mask, i64 n,
+                std::uint8_t* out);
+  // The prefilter of splines on lines side by side. power is pole^(n - 1) for
+  // Edge::mirror and pole^n for Edge::reflect.
+  void (*spline)(double* lines, i64 n, const double* poles, const double* powers, int count, double gain, Edge edge);
+  // Copies whole cache lines past the caches; `to` starts one.
+  void (*stream)(void* to, const void* from, i64 bytes);
+  const char* name;
+};
+
+const Loops& loops();
+
+}  // namespace turbosci

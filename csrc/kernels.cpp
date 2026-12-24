@@ -2,6 +2,10 @@
 // time. They do scipy's arithmetic in scipy's order, so the last bits are the
 // same; `trusted` in _common.py compares both before the first use. Threads
 // are the caller's business: each of them calls with a range of its own.
+#include "image.h"
+#include "image_loops.h"
+#include "pool.h"
+
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -456,7 +460,16 @@ bool linear(const Array& values, const std::vector<Array>& grid, const Array& pl
 
 }  // namespace
 
+namespace turbosci {
+static const turbo::Api* lent = nullptr;
+const turbo::Api& api() { return *lent; }
+}  // namespace turbosci
+
 PYBIND11_MODULE(_core, m) {
+  const auto capsule = py::module_::import("turbonum._core").attr("api").cast<py::capsule>();
+  turbosci::lent = capsule.get_pointer<const turbo::Api>();
+  if (turbosci::lent->version < turbo::Api::kVersion) throw py::import_error("turbosci needs a newer turbonum");
+  turbosci::add_image(m);
   m.def("distances", &distances, py::arg("metric"), py::arg("a"), py::arg("b"), py::arg("out").noconvert(), py::arg("lo"), py::arg("hi"));
   m.def("density", &density, py::arg("points"), py::arg("values"), py::arg("places"), py::arg("norm"), py::arg("out").noconvert(),
         py::arg("lo"), py::arg("hi"));

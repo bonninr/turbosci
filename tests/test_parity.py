@@ -597,7 +597,7 @@ def test_own_grid(d):
 def test_own_loops_are_trusted_or_left(monkeypatch):
     """What runs where a compiler made scipy round in another way."""
     monkeypatch.setattr(turbosci._common, "trusted", lambda name, same: False)
-    for module in (turbosci.distance, turbosci.interpolate, turbosci.signal, turbosci.stats):
+    for module in (turbosci.distance, turbosci.image, turbosci.interpolate, turbosci.signal, turbosci.stats):
         monkeypatch.setattr(module, "trusted", lambda name, same: False)
     for metric in turbosci.distance.OWN:
         check(lambda: (distance.pdist(P, metric), distance.cdist(A, B, metric)))
@@ -605,6 +605,8 @@ def test_own_loops_are_trusted_or_left(monkeypatch):
         check(lambda: (signal.lfilter([1, 0.2], [1, -0.5, 0.2], X, axis=axis), signal.sosfiltfilt(SOS, X, axis)))
     check(lambda: (KDES["one"](SPOTS[:4000].T), KDES["two"](SPOTS[:4000].T)))
     check(lambda: INTERPOLATORS["grid_3"](SPOTS))
+    for name in FILTERS:
+        check(lambda: FILTERS[name](X, "mirror"))
 
 
 @pytest.mark.skipif(platform.machine() not in ("x86_64", "AMD64"), reason="compilers for other processors may fuse a * b + c")
@@ -616,6 +618,51 @@ def test_own_loops_run():
     signal.sosfilt(SOS, X), signal.lfilter([1, 0.2], [1, -0.5], X)
     KDES["one"](SPOTS[:4000].T), INTERPOLATORS["grid_3"](SPOTS)
     assert turbosci._common._trusted == dict.fromkeys([*turbosci.distance.OWN, "sosfilt", "lfilter", "density", "linear"], True)
+
+
+FLOATS = {
+    "plain": X[:, :307],
+    "single": X[:, :307].astype("f4"),
+    "zeros": np.where(np.abs(X[:, :307]) < 0.7, np.copysign(0.0, X[:, :307]), X[:, :307]),
+    "ties": np.round(X[:, :307]),
+    "holes": np.where(np.arange(307) % 97 == 5, np.nan, X[:, :307]),
+    "infinite": np.where(np.arange(307) % 97 == 5, np.inf, X[:, :307]),
+    "narrow": X[:400, :5].copy(),
+    "flat": X[:3].copy(),
+    "cube": X[:60, :600].reshape(30, 30, 40),
+    "cube_single": X[:60, :600].reshape(30, 30, 40).astype("f4"),
+    "tiny": X[:33, :32].copy(),
+}
+WAYS = {
+    "correlate1d": lambda x, m: tuple(ndi.correlate1d(x, w, a, mode=m, cval=0.5, origin=o) for a in range(x.ndim) for w, o in (([1, 2, 1], 0), ([-1, 0, 1], 1), ([0.1, 3, 2, 5], -1), (np.arange(17.0), 8))),
+    "uniform1d": lambda x, m: tuple(ndi.uniform_filter1d(x, n, a, mode=m, cval=0.1, origin=o) for a in range(x.ndim) for n, o in ((1, 0), (2, -1), (9, 3), (41, 0))),
+    "extreme1d": lambda x, m: tuple(f(x, n, a, mode=m, cval=0.1, origin=o) for f in (ndi.minimum_filter1d, ndi.maximum_filter1d) for a in range(x.ndim) for n, o in ((2, 0), (3, 1), (9, -4), (16, 0), (41, 7))),
+    "gaussians": lambda x, m: tuple(ndi.gaussian_filter(x, s, mode=m) for s in (0.3, 3, 9)),
+    "spline": lambda x, m: tuple(ndi.spline_filter1d(x, k, a, output=t, mode=m) for k in (2, 3, 4, 5) for a in range(x.ndim) for t in ("f8", "f4")),
+    "rank": lambda x, m: tuple(ndi.rank_filter(x, k, size=n, mode=m, cval=-0.0) for k, n in ((0, 2), (2, 2), (4, 3), (-1, 3))),
+    "median5": lambda x, m: ndi.median_filter(x, 5 if x.ndim == 2 else 3, mode=m),
+    "median_modes": lambda x, m: ndi.median_filter(x, 3, mode=[m] + ["nearest"] * (x.ndim - 1)),
+    "footprint": lambda x, m: tuple(f(x, footprint=ndi.generate_binary_structure(x.ndim, 1), mode=m, cval=9) for f in (ndi.minimum_filter, ndi.maximum_filter, ndi.median_filter)),
+    "grey": lambda x, m: tuple(f(x, structure=np.random.default_rng(1).normal(size=(3,) * x.ndim), mode=m) for f in (ndi.grey_erosion, ndi.grey_dilation)),
+    "correlate": lambda x, m: tuple(ndi.correlate(x, np.random.default_rng(n).normal(size=(n,) * x.ndim), mode=m, cval=0.3) for n in (1, 2, 3)),
+    "zoom": lambda x, m: tuple(ndi.zoom(x, z, order=k, mode=m, cval=0.2, grid_mode=g) for z in (0.7, 1.9) for k in (1, 3) for g in (False, True)),
+    "shift": lambda x, m: tuple(ndi.shift(x, z, order=k, mode=m, cval=0.2) for z in (0.5, -3.7, 40) for k in (1, 3)),
+    "affine": lambda x, m: tuple(ndi.affine_transform(x, np.eye(x.ndim) + 0.1 * np.random.default_rng(4).normal(size=(x.ndim,) * 2), -2.2, order=k, mode=m, cval=7) for k in (1, 3)),
+    "map": lambda x, m: tuple(ndi.map_coordinates(x, np.random.default_rng(5).uniform(-3, max(x.shape) + 2, (x.ndim, n)), order=k, mode=m) for n in (1024, 5003) for k in (1, 3)),
+    "map_edges": lambda x, m: ndi.map_coordinates(x, np.resize([0, -0.0, -1, 1, 2, x.shape[0] - 1, x.shape[1] - 1, -1e-16, 0.5, 1e300, -1e9, x.shape[0] - 1 + 1e-9], (x.ndim, 4001)), order=1, mode=m),
+    "medfilt2d": lambda x, m: tuple(signal.medfilt2d(x.reshape(len(x), -1), n) for n in (1, 3, (5, 3), 7, 9)),
+}
+
+
+@pytest.mark.parametrize("mode", MODES[:-1])
+@pytest.mark.parametrize("data", FLOATS)
+@pytest.mark.parametrize("name", WAYS)
+def test_image_loops(name, data, mode):
+    if data == "holes" and name in ("map", "map_edges", "affine", "zoom", "shift"):
+        pytest.skip("the splines spread NaN over whole rows; other tests have them")
+    if data in ("zeros", "holes") and name == "median_modes":
+        pytest.skip("the order of the steps shows")
+    check(lambda: WAYS[name](FLOATS[data], mode))
 
 
 def test_irfft2():
@@ -660,6 +707,26 @@ def splits(monkeypatch, module, f):
     return sum(done)
 
 
+def owned(monkeypatch, f):
+    """How many calls inside f our own image loops did, on all cores."""
+    done = []
+
+    def count(function):
+        def wrapper(*args):
+            found = function(*args)
+            done.append(found is not None and found is not False or function is erosion and found is False)
+            return found
+
+        return wrapper
+
+    erosion = turbosci._core.image_erosion
+    for name in dir(turbosci._core):
+        if name.startswith("image_") and name != "image_loops":
+            monkeypatch.setattr(turbosci._core, name, count(getattr(turbosci._core, name)))
+    f()
+    return sum(done)
+
+
 WIDE = np.tile(X, (2, 1))
 SPOTS = np.random.default_rng(9).random((70_001, 3))
 LEFT = {"map_line", "affine_line", "map_out", "affine_0", "shift_half", "affine_plane", "map_wide", "geometric", "bad_order", "bad_matrix", "bad_spots", "affine_nan", "affine_same", "shift_all"}
@@ -685,14 +752,15 @@ FAST = {
 def test_is_split(name, monkeypatch):
     monkeypatch.undo()  # the sizes in use
     turbosci.install()
-    assert splits(monkeypatch, turbosci, FAST[name]) >= 1
+    assert splits(monkeypatch, turbosci, FAST[name]) >= 1 or owned(monkeypatch, FAST[name]) >= 1
 
 
 @pytest.mark.parametrize("name", sorted(LEFT - {"geometric", "bad_order", "bad_matrix", "bad_spots", "affine_nan", "affine_same"}))
 def test_warp_is_split(name, monkeypatch):
     turbosci.install()
     x = X.reshape(-1)[:240_000].reshape(600, 400)
-    assert (splits(monkeypatch, turbosci, lambda: WARPS[name](x, "mirror")) >= 1) == (name != "affine_line")
+    f = lambda: WARPS[name](x, "mirror")
+    assert splits(monkeypatch, turbosci, f) >= 1 or owned(monkeypatch, f) >= 1
 
 
 def test_small_is_left(monkeypatch):

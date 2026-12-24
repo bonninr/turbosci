@@ -14,7 +14,7 @@ if(NOT pybind11_DIR)
 endif()
 find_package(pybind11 CONFIG REQUIRED)
 
-pybind11_add_module(_core csrc/kernels.cpp csrc/image.cpp csrc/lines.cpp csrc/steps.cpp csrc/image_basic.cpp)
+pybind11_add_module(_core csrc/kernels.cpp csrc/image.cpp csrc/lines.cpp csrc/steps.cpp csrc/near.cpp csrc/image_basic.cpp)
 
 # The loops of csrc/image_loops.inl are built for the baseline of the platform,
 # and on x86 for SSE4 and AVX2 too; the processor decides when the module loads.

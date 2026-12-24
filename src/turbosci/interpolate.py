@@ -1,12 +1,15 @@
 """Interpolators evaluated at many points."""
 from __future__ import annotations
 
+import copy
+
 import numpy as np
 import scipy.interpolate
+import scipy.spatial
 from scipy.interpolate import interp1d
 from turbonum import split, threads
 
-from . import _core
+from . import _core, distance
 from ._common import MIN_ITEMS, patch, plain, trusted
 
 MIN_QUERIES = 1 << 12
@@ -96,11 +99,29 @@ def _grid(original):
     return wrapper
 
 
+class _Tree:
+    """The tree of a nearest neighbour interpolator, with our own grid."""
+
+    def __init__(self, tree):
+        self._tree = tree
+
+    def __getattr__(self, name):
+        return getattr(self._tree, name)
+
+    def query(self, x, **options):
+        if not options and distance.trusted("tree", lambda: distance._near_agrees(type(self._tree))):
+            found = distance.nearest(self._tree, self._tree.query, x)
+            if found is not None:
+                return found
+        return self._tree.query(x, **{"workers": threads(), **options})
+
+
 def _nearest(original):
     def wrapper(self, *args, **query_options):
-        if "workers" not in query_options and not split.in_worker():
+        if "workers" not in query_options and not split.in_worker() and type(getattr(self, "tree", None)) is scipy.spatial.cKDTree:
             if args and all(type(x) is np.ndarray for x in args) and args[0].size >= MIN_QUERIES * self.points.shape[1]:
-                query_options["workers"] = threads()
+                self = copy.copy(self)
+                self.tree = _Tree(self.tree)
         return original(self, *args, **query_options)
 
     return wrapper

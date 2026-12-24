@@ -30,6 +30,7 @@ LEAST = {
     "image.MIN_READS": 1 << 16,
     "image.MIN_POINTS": 1 << 14,
     "distance.MIN_WORK": 1 << 18,
+    "distance.MIN_QUERIES": 1 << 10,
     "signal.MIN_FFT": 1 << 16,
     "stats.MIN_PAIRS": 1 << 16,
 }
@@ -368,6 +369,68 @@ def test_tree(name, data):
     elif data == "single":
         x = np.asfortranarray(x.astype("f4"))
     check(lambda: TREES[name](tree, x))
+
+
+CLOUDS = {
+    "even": lambda r, n, d: r.random((n, d)),
+    "lattice": lambda r, n, d: r.integers(0, 12, (n, d)) / 8,
+    "pairs": lambda r, n, d: np.repeat(r.random(((n + 1) // 2, d)), 2, axis=0),
+    "clusters": lambda r, n, d: r.normal(size=(n, d)) * 1e-3 + r.integers(0, 3, (n, 1)),
+    "one_far": lambda r, n, d: np.r_[r.random((n - 1, d)), np.full((1, d), 1e6)],
+    "flat": lambda r, n, d: r.random((n, d)) * ([1.0] * (d - 1) + [0.0]),
+    "thin": lambda r, n, d: r.random((n, d)) * ([1.0] * (d - 1) + [1e-9]),
+    "shifted": lambda r, n, d: r.random((n, d)) + 1e9,
+    "tiny": lambda r, n, d: r.random((n, d)) * 1e-170,
+    "huge": lambda r, n, d: r.random((n, d)) * 1e170,
+}
+
+
+@pytest.mark.parametrize("d", [1, 2, 3, 4])
+@pytest.mark.parametrize("cloud", CLOUDS)
+@np.errstate(all="ignore")
+def test_grid_of_cells(cloud, d):
+    r = np.random.default_rng(28)
+    for n in (3, 300) if cloud in ("tiny", "flat") else (3, 400, 5000):
+        points = CLOUDS[cloud](r, n, d)
+        tree = KDTree(points)
+        low, extent = points.min(axis=0), np.ptp(points[: n - 1], axis=0)
+        x = low + extent * (r.random((1200, d)) * 1.2 - 0.1)
+        x[:300] = points[r.integers(0, len(points), 300)]
+        x[300] += 50 * extent
+        reach = float(extent.max()) * (5 / n) ** (1 / d) / 2
+        for k in (1, 2, 8, 33):
+            check(lambda: tree.query(x, k))
+        check(lambda: tree.query(x.reshape(12, 100, d), 3))
+        check(lambda: tree.query(x, 2, 0, 2.0, np.inf, 1))
+        for radius in (reach, 0, reach * r.random(1200), np.full(1200, reach)[:, None], -reach, np.nan, np.inf if n == 3 else reach / 5):
+            check(lambda: tree.query_ball_point(x, radius).tolist())
+            check(lambda: tree.query_ball_point(x, radius, return_length=True))
+        check(lambda: tree.query_ball_point(x.reshape(12, 100, d), reach).tolist())
+        check(lambda: tree.query_ball_point(x, reach, return_sorted=True).tolist())
+        check(lambda: tree.query_ball_point(x, reach, 3).tolist())
+        if cloud == "even":
+            around = KDTree(points, boxsize=1.0)
+            check(lambda: around.query(x % 1.0, 2))
+            check(lambda: around.query_ball_point(x % 1.0, reach).tolist())
+            if 1 < d < n:
+                check(lambda: interpolate.NearestNDInterpolator(points, np.arange(n))(x))
+
+
+def test_grid_of_cells_is_used(monkeypatch):
+    turbosci.install()
+    r = np.random.default_rng(29)
+    done = []
+    for name in ("near_nearest", "near_within"):
+        original = getattr(turbosci._core, name)
+        monkeypatch.setattr(turbosci._core, name, lambda *args, original=original: done.append(original(*args)) or done[-1])
+    for d in (2, 3):
+        tree, x = KDTree(r.random((9000, d))), r.random((9000, d))
+        done.clear()
+        tree.query(x, 4)
+        tree.query_ball_point(x, 0.05)
+        interpolate.NearestNDInterpolator(x, x[:, 0])(x[::-1])
+        # The first calls also compare the grid with a tree.
+        assert len(done) >= 3 and all(left is not None and left.size < 9 for left in done)
 
 
 MORE = {

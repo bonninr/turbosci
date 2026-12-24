@@ -2,9 +2,11 @@
 // time. They do scipy's arithmetic in scipy's order, so the last bits are the
 // same; `trusted` in _common.py compares both before the first use.
 #include "arrays.h"
+#include "clones.h"
 #include "image.h"
 #include "image_loops.h"
 #include "lines.h"
+#include "near.h"
 #include "pool.h"
 #include "steps.h"
 
@@ -21,19 +23,6 @@
 #include <memory>
 #include <stdexcept>
 #include <vector>
-
-#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__) && defined(__gnu_linux__)
-#define TURBO_CLONES __attribute__((target_clones("avx2", "default")))
-#else
-#define TURBO_CLONES
-#endif
-#if defined(__GNUC__)
-#define TURBO_INLINE inline __attribute__((always_inline))
-#define TURBO_LAMBDA __attribute__((always_inline))
-#else
-#define TURBO_INLINE __forceinline
-#define TURBO_LAMBDA
-#endif
 
 namespace py = pybind11;
 
@@ -502,6 +491,7 @@ PYBIND11_MODULE(_core, m) {
   turbosci::add_image(m);
   turbosci::add_lines(m);
   turbosci::add_steps(m);
+  turbosci::add_near(m);
   m.def("distances", &distances, py::arg("metric"), py::arg("a"), py::arg("b"), py::arg("out").noconvert());
   m.def("linear", &linear, py::arg("values"), py::arg("grid"), py::arg("places"), py::arg("strict"), py::arg("fill"),
         py::arg("out").noconvert());

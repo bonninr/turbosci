@@ -65,6 +65,19 @@ def layout(x):
     return sorted((i for i in range(x.ndim) if x.shape[i] > 1), key=lambda i: -abs(x.strides[i]))
 
 
+# clang picks which of two NaN a sum passes on, and with it the sign, in its own
+# way: on Intel processors only macOS has a scipy from that compiler.
+NAN_IS_OPEN = (platform.system(), platform.machine()) == ("Darwin", "x86_64")
+
+
+def bits(x):
+    if NAN_IS_OPEN and x.dtype.kind in "fc":
+        x = np.atleast_1d(np.array(x, order="C"))
+        reals = x.view(x.real.dtype)
+        reals[np.isnan(reals)] = np.nan
+    return x.tobytes()
+
+
 def check(f):
     turbosci.uninstall()
     expected = outcome(f)
@@ -75,8 +88,8 @@ def check(f):
     for x, y in zip(*(r if isinstance(r, tuple) else (r,) for r in (expected[0], found[0])), strict=True):
         if isinstance(x, np.ndarray) and x.dtype != object:
             assert x.dtype == y.dtype and x.shape == y.shape
-            alike = x.tobytes() == y.tobytes()  # compared here: pytest would take minutes to show how they differ
-            assert alike, f"{np.sum(x != y)} of {x.size} values differ"
+            alike = bits(x) == bits(y)  # compared here: pytest would take minutes to show how they differ
+            assert alike, f"{np.sum((x != y) & ((x == x) | (y == y)))} of {x.size} values differ, or else the bits of zeros or NaN"
             assert layout(x) == layout(y)
         else:
             assert repr(x) == repr(y)
@@ -764,7 +777,10 @@ def test_own_loops_run():
         WAYS[name](X, "mirror")
     names = "sections sosfilt lfilter filtfilt sosfiltfilt upfirdn ranks density linear medfilt2d spline_filter1d rank_filter correlate zoom_shift geometric_transform".split()
     names += ["correlate1d correlate", "uniform_filter1d uniform", "min_or_max_filter1d minimum", "min_or_max_filter1d maximum", "min_or_max_filter 0", "min_or_max_filter 1"]
-    assert turbosci._common._trusted == dict.fromkeys([*turbosci.distance.OWN, *names], True)
+    expected = dict.fromkeys([*turbosci.distance.OWN, *names], True)
+    if platform.system() == "Darwin":  # its compiler sums the products in another order
+        expected["cosine"] = turbosci._common._trusted["cosine"]
+    assert turbosci._common._trusted == expected
 
 
 SECTIONS = [signal.butter(n, 0.2, output="sos") for n in (1, 4, 5, 8)]
@@ -831,6 +847,8 @@ FLOATS = {
     "cube_single": X[:60, :600].reshape(30, 30, 40).astype("f4"),
     "tiny": X[:33, :32].copy(),
 }
+# Farther out, scipy reads memory that is not its own on Windows on ARM.
+FAR = 1e9 if (platform.system(), platform.machine()) == ("Windows", "ARM64") else 1e300
 WAYS = {
     "correlate1d": lambda x, m: tuple(ndi.correlate1d(x, w, a, mode=m, cval=0.5, origin=o) for a in range(x.ndim) for w, o in (([1, 2, 1], 0), ([-1, 0, 1], 1), ([0.1, 3, 2, 5], -1), (np.arange(17.0), 8))),
     "uniform1d": lambda x, m: tuple(ndi.uniform_filter1d(x, n, a, mode=m, cval=0.1, origin=o) for a in range(x.ndim) for n, o in ((1, 0), (2, -1), (9, 3), (41, 0))),
@@ -850,7 +868,7 @@ WAYS = {
     "shift": lambda x, m: tuple(ndi.shift(x, z, order=k, mode=m, cval=0.2) for z in (0.5, -3.7, 40) for k in (1, 3)),
     "affine": lambda x, m: tuple(ndi.affine_transform(x, np.eye(x.ndim) + 0.1 * np.random.default_rng(4).normal(size=(x.ndim,) * 2), -2.2, order=k, mode=m, cval=7) for k in (1, 3)),
     "map": lambda x, m: tuple(ndi.map_coordinates(x, np.random.default_rng(5).uniform(-3, max(x.shape) + 2, (x.ndim, n)), order=k, mode=m) for n in (1024, 5003) for k in (1, 3)),
-    "map_edges": lambda x, m: ndi.map_coordinates(x, np.resize([0, -0.0, -1, 1, 2, x.shape[0] - 1, x.shape[1] - 1, -1e-16, 0.5, 1e300, -1e9, x.shape[0] - 1 + 1e-9], (x.ndim, 4001)), order=1, mode=m),
+    "map_edges": lambda x, m: ndi.map_coordinates(x, np.resize([0, -0.0, -1, 1, 2, x.shape[0] - 1, x.shape[1] - 1, -1e-16, 0.5, FAR, -1e9, x.shape[0] - 1 + 1e-9], (x.ndim, 4001)), order=1, mode=m),
     "medfilt2d": lambda x, m: tuple(signal.medfilt2d(x.reshape(len(x), -1), n) for n in (1, 3, (5, 3), 7, 9)),
 }
 

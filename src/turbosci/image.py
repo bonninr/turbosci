@@ -42,12 +42,19 @@ def _one_mode(mode):
     return mode
 
 
-def _agrees(run, *settings) -> bool:
+def _agrees(run, *settings, order=False) -> bool:
     """run(x, own, one of each of the settings) with our loops and scipy's."""
     x = np.random.default_rng(0).normal(size=(50, 143))
-    for dtype in "df":
+    given = [x]
+    if order:
+        # Which of two zeros and what of a NaN such a filter keeps depends on
+        # the instructions that a compiler chose for scipy.
+        given += [np.round(x), np.where(x > 2, np.nan, x)]
+    for x, dtype in itertools.product(given, "df"):
         for chosen in itertools.product(*settings):
             expected, found = (run(x.astype(dtype), own, *chosen) for own in (False, True))
+            if found is None and np.isnan(x).any():  # our loops may leave these to scipy
+                continue
             if found is None or expected.dtype != found.dtype or expected.tobytes() != found.tobytes():
                 return False
     return True
@@ -81,7 +88,7 @@ class _Image(Module):
             function(x, given, axis, out, mode, 0.5, 0, *last)
             return out
 
-        if not trusted(f"{name} {kind}", lambda: _agrees(run, (3, 4, 5, 11), (0, 1), (2, 4))):
+        if not trusted(f"{name} {kind}", lambda: _agrees(run, (3, 4, 5, 11), (0, 1), (2, 4), order=kind in ("minimum", "maximum"))):
             self._catch_up(waiting)
             return False
         step = _given(kind, given, mode, value, origin)
@@ -181,7 +188,7 @@ class _Image(Module):
             done = call(own, x, shape, out, mode, [0, 1])
             return out if done or not own else None
 
-        return trusted(name, lambda: _agrees(run, (2, 4)))
+        return trusted(name, lambda: _agrees(run, (2, 4), order=name != "correlate"))
 
     def _rows(self, run, input, footprint, output, mode, least=MIN_READS):
         """run(input rows, output rows, slice of rows) for rows with those

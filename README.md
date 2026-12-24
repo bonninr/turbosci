@@ -97,7 +97,7 @@ scipy's own code computes many of the values; each thread gets a part of the inp
 - eight special functions, for processors with AVX2 and FMA and glibc 2.29 or later;
 - nearest neighbours and neighbours within a distance for points on two or three axes.
 
-Each of these loops is compared with scipy before its first use. Where a compiler made scipy round in another way, scipy's code runs instead. `NOTICE` names the works whose formulas the loops follow.
+Each of these loops is compared with scipy before its first use. Where a compiler made scipy round in another way, scipy's code runs instead. On macOS with Intel processors, the sign bit of a NaN may differ from scipy's; the numbers are the same. `NOTICE` names the works whose formulas the loops follow.
 
 The parts:
 

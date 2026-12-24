@@ -1,4 +1,5 @@
 """Every accelerated call against scipy itself, bit for bit."""
+import platform
 import warnings
 
 import numpy as np
@@ -511,6 +512,121 @@ def test_interpolate(name, data):
         x[::333] = np.nan
     x = {"single": x.astype("f4"), "fortran": np.asfortranarray(x), "few": x[:50]}.get(data, x)
     check(lambda: INTERPOLATORS[name](x))
+
+
+EDGES = [0.0, -0.0, 1e-310, 1e200, -1e200, 1e-200, np.inf, -np.inf, np.nan, 1.0, -1.0]
+
+
+@pytest.mark.parametrize("metric", sorted(turbosci.distance.OWN))
+def test_own_distances(metric):
+    r = np.random.default_rng(10)
+    for width in (*range(1, 20), 33, 3000):
+        rows = 60_000 // (width + 20)
+        x, y = r.normal(size=(rows, width)), r.normal(size=(rows + 5, width))
+        y[:9] = x[:9] * r.choice([1, -3, 0.1], (9, 1))  # cosines of about one
+        check(lambda: distance.pdist(x, metric))
+        check(lambda: distance.cdist(x, y, metric))
+    x = r.choice(EDGES, (1200, 6))
+    check(lambda: distance.pdist(x, metric))
+    check(lambda: distance.cdist(x, x[::-2], metric))
+
+
+ORDERS = [(1, 2), (2, 1), (2, 2), (5, 3), (3, 5), (1, 16), (16, 16), (17, 2)]
+
+
+@pytest.mark.parametrize("scale", [1.0, -2.5, 0.0])
+@pytest.mark.parametrize("up,down", ORDERS)
+def test_own_filter(up, down, scale):
+    r = np.random.default_rng(11)
+    b, a = r.normal(size=up), r.normal(size=down) / 8
+    a[0] = scale
+    edges = r.choice(EDGES, (301, 263))
+    for x in (X, X[:9], X[:, :3], X[:300].reshape(20, 15, 601), CUBE.astype(float), edges, X[:, ::2]):
+        check(lambda: signal.lfilter(b, a, x))
+        check(lambda: signal.lfilter(b.astype("f4"), a, x, axis=0))
+    check(lambda: signal.lfilter(b * 1j, a, X))
+    check(lambda: signal.lfilter(np.zeros(0), a, X))
+
+
+@pytest.mark.parametrize("sections", [1, 2, 5])
+def test_own_sections(sections):
+    r = np.random.default_rng(12)
+    sos = r.normal(size=(sections, 6)) / 4
+    sos[:, 3] = 1
+    edges = r.choice(EDGES, (301, 263))
+    for x in (X, X[:9], X[:, :3], X[:300].reshape(20, 15, 601), edges, X[0]):
+        state = r.normal(size=(sections, *x.shape[:-1], 2))
+        check(lambda: signal.sosfilt(sos, x))
+        check(lambda: signal.sosfilt(sos, x, zi=state))
+        check(lambda: signal.sosfilt(sos, x, axis=0))
+
+
+@pytest.mark.parametrize("d", [1, 2, 3, 5])
+def test_own_density(d):
+    r = np.random.default_rng(13)
+    for n, m in ((300, 511), (301, 513), (2000, 5000), (9, 20_001)):
+        weights = r.random(n)
+        density = stats.gaussian_kde(r.normal(size=(d, n)) * 10.0 ** r.uniform(-3, 3, (d, 1)), weights=weights)
+        spots = density.resample(m, seed=1) * 1.5
+        check(lambda: density(spots))
+        spots[0, 7] = np.inf
+        check(lambda: density(spots))
+        check(lambda: density(spots * 0 + 1e160))
+
+
+@pytest.mark.parametrize("d", [3, 4, 6, 7])
+def test_own_grid(d):
+    r = np.random.default_rng(14)
+    shape = (2, 9, 5, 3, 2, 4, 2)[:d]
+    even = [np.linspace(-1, 2, n) for n in shape]
+    ragged = [np.sort(r.normal(size=n) ** 3) for n in shape]
+    for grid in (even, ragged, [g[::-1] for g in even]):
+        for values in (r.normal(size=shape), np.asfortranarray(r.normal(size=shape)), r.normal(size=shape).astype("f4"), r.normal(size=(*shape, 2))):
+            low, high = np.array([(min(g), max(g)) for g in grid]).T
+            x = low + (high - low) * r.random((20_000, d))
+            for k, g in enumerate(grid):
+                x[: 5 * len(g) : 5, k] = g  # on the lines
+            wide = x * 1.3 - 0.1
+            wide[70:90, 1] = r.choice(EDGES, 20)
+            check(lambda: interpolate.RegularGridInterpolator(grid, values)(np.clip(x, low, high)))
+            check(lambda: interpolate.RegularGridInterpolator(grid, values)(wide))
+            for fill in (None, np.nan, 5, 2.5):
+                check(lambda: interpolate.RegularGridInterpolator(grid, values, bounds_error=False, fill_value=fill)(wide))
+
+
+def test_own_loops_are_trusted_or_left(monkeypatch):
+    """What runs where a compiler made scipy round in another way."""
+    monkeypatch.setattr(turbosci._common, "trusted", lambda name, same: False)
+    for module in (turbosci.distance, turbosci.interpolate, turbosci.signal, turbosci.stats):
+        monkeypatch.setattr(module, "trusted", lambda name, same: False)
+    for metric in turbosci.distance.OWN:
+        check(lambda: (distance.pdist(P, metric), distance.cdist(A, B, metric)))
+    for axis in (0, 1):
+        check(lambda: (signal.lfilter([1, 0.2], [1, -0.5, 0.2], X, axis=axis), signal.sosfiltfilt(SOS, X, axis)))
+    check(lambda: (KDES["one"](SPOTS[:4000].T), KDES["two"](SPOTS[:4000].T)))
+    check(lambda: INTERPOLATORS["grid_3"](SPOTS))
+
+
+@pytest.mark.skipif(platform.machine() not in ("x86_64", "AMD64"), reason="compilers for other processors may fuse a * b + c")
+def test_own_loops_run():
+    turbosci.install()
+    turbosci._common._trusted.clear()
+    for metric in turbosci.distance.OWN:
+        distance.pdist(P, metric)
+    signal.sosfilt(SOS, X), signal.lfilter([1, 0.2], [1, -0.5], X)
+    KDES["one"](SPOTS[:4000].T), INTERPOLATORS["grid_3"](SPOTS)
+    assert turbosci._common._trusted == dict.fromkeys([*turbosci.distance.OWN, "sosfilt", "lfilter", "density", "linear"], True)
+
+
+def test_irfft2():
+    r = np.random.default_rng(15)
+    for shape in ((600, 301), (512, 401), (301, 383), (263, 1009), (2, 40_001), (40_001, 2)):
+        for kind in ("c16", "c8"):
+            x = (r.normal(size=shape) + 1j * r.normal(size=shape)).astype(kind)
+            for norm in ("backward", "ortho", "forward"):
+                check(lambda: fft.irfft2(x, norm=norm))
+                check(lambda: fft.hfftn(np.asfortranarray(x), axes=(1, 0), norm=norm))
+                check(lambda: fft.irfftn(x, (shape[0], 2 * shape[1] - 1), norm=norm))
 
 
 def test_uninstall():

@@ -8,15 +8,21 @@ import scipy.signal._signaltools as _signaltools
 import scipy.signal._upfirdn as _upfirdn
 from turbonum import split, threads
 
-from ._common import MIN_ITEMS, Module, other_axis, patch, plain, put
+from . import _core
+from ._common import MIN_ITEMS, Module, other_axis, patch, plain, put, rows, spread, trusted
 
 LANES = 16
+# The most terms of a filter in our own loop.
+MOST_TERMS = 16
 MIN_FFT = 1 << 18
+MIN_LINES = 1 << 10
 
 
 def _channels(original):
     """lfilter(b, a, x), sosfilt(sos, x) and the like without a state."""
     before = {"lfilter": 2, "filtfilt": 2, "sosfilt": 1, "sosfiltfilt": 1}[original.__name__]
+    # Rows that pay for the preparations of a call.
+    least = 64 if original.__name__.endswith("filtfilt") else 1
 
     def wrapper(*args, **kwargs):
         if len(args) in (before + 1, before + 2) and set(kwargs) <= ({"axis"} if len(args) == before + 1 else set()):
@@ -24,10 +30,32 @@ def _channels(original):
             other = other_axis(x, axis)
             if other is not None:
                 axis %= x.ndim
-                found = split.rows(lambda part: original(*args[:before], part, axis=axis), x, other)
+                found = rows(lambda part: original(*args[:before], part, axis=axis), x, other, least)
                 if found is not None:
                     return found
         return original(*args, **kwargs)
+
+    return wrapper
+
+
+def _remembered(original):
+    """The state a filter starts from, for the last few filters. It comes from
+    BLAS, whose threads stay busy for a while after each call, and every part
+    of the input asks for it again."""
+    known: dict = {}
+
+    def wrapper(*args, **kwargs):
+        if kwargs or not all(plain(x) for x in args):
+            return original(*args, **kwargs)
+        key = tuple((x.dtype.str, x.shape, x.tobytes()) for x in args)
+        found = known.get(key)
+        if found is None:
+            found = original(*args)
+            if len(known) >= 16:
+                known.clear()
+            known[key] = found.copy()
+            return found
+        return found.copy()
 
     return wrapper
 
@@ -49,7 +77,61 @@ def _upfirdn_apply(original):
     return wrapper
 
 
+def _lfilter(b, a, x):
+    """Lines along the last axis with our own loop, or None."""
+    if x.dtype != np.float64 or not x.flags.c_contiguous or not x.flags.aligned or not all(plain(c) and c.ndim == 1 and c.size and c.dtype.itemsize <= 8 for c in (b, a)):
+        return None
+    terms = max(b.size, a.size)
+    if not 1 < terms <= MOST_TERMS or not a[0]:
+        return None
+    b, a = (np.concatenate([c, np.zeros(terms - c.size)]) for c in (b, a))
+    if a[0] != 1:
+        with np.errstate(all="ignore"):
+            b, a = b / a[0], a / a[0]
+    made = np.empty(x.shape)
+    _core.lfilter(b, a, x.reshape(-1, x.shape[-1]), made.reshape(-1, x.shape[-1]))
+    return made
+
+
+def _lfilter_agrees(function) -> bool:
+    r = np.random.default_rng(0)
+    b, a, x = r.normal(size=5), np.array([2.0, -0.5, 0.2, 0.1]), r.normal(size=(9, 99))
+    return function(b, a, x, -1).tobytes() == _lfilter(b, a, x).tobytes()
+
+
+def _sosfilt(original):
+    """Sections over lines, in place, with the state each line starts from."""
+
+    def fits(*arrays):
+        return all(plain(x) and x.dtype == np.float64 and x.flags.carray for x in arrays[1:]) and plain(arrays[0]) and arrays[0].dtype == np.float64
+
+    def agrees():
+        r = np.random.default_rng(0)
+        sos, x, state = r.normal(size=(2, 6)) / 4, r.normal(size=(9, 99)), r.normal(size=(9, 2, 2))
+        sos[:, 3] = 1
+        y, after = x.copy(), state.copy()
+        original(sos, x, state)
+        _core.sosfilt(sos, y, after)
+        return x.tobytes() == y.tobytes() and state.tobytes() == after.tobytes()
+
+    def wrapper(sos, x, zi):
+        if fits(sos, x, zi) and x.size >= MIN_LINES and trusted("sosfilt", agrees):
+            return _core.sosfilt(np.ascontiguousarray(sos), x, zi)
+        return original(sos, x, zi)
+
+    return wrapper
+
+
 class _Sigtools(Module):
+    def _linear_filter(self, b, a, x, axis=-1, *state):
+        function = self._original._linear_filter
+        if not state and type(x) is np.ndarray and x.ndim > 1 and x.size >= MIN_LINES and axis in (-1, x.ndim - 1) and type(a) is type(b) is np.ndarray:
+            if trusted("lfilter", lambda: _lfilter_agrees(function)):
+                found = _lfilter(b, a, x)
+                if found is not None:
+                    return found
+        return function(b, a, x, axis, *state)
+
     def _medfilt2d(self, image, size):
         """Rows with those around them; past the edges there are zeros."""
         function = self._original._medfilt2d
@@ -74,15 +156,12 @@ class _Fft(Module):
     groups. Arrays with more axes are grouped in another way."""
 
     def _lines(self, function, input, axis, output, *after):
-        lines = input.shape[1 - axis]
-        ranges = [(lo * LANES, hi * LANES) for lo, hi in split.bounds(lines // LANES)]
-        ranges[-1] = ranges[-1][0], lines
 
         def job(lo, hi):
             part = (slice(None),) * (1 - axis) + (slice(lo, hi),)
             function(input[part], (axis,), *after, output[part], 1)
 
-        if split.pieces(job, ranges) is None:
+        if spread(job, input.shape[1 - axis], LANES) is None:
             function(input, (axis,), *after, output, 1)
 
     def _axes(self, input, axes, norm, workers):
@@ -129,6 +208,20 @@ class _Fft(Module):
             made = np.empty(shape, input.real.dtype)
             self._lines(self._original.c2r, input, found[0], made, length, forward, norm)
             return made
+        found = self._axes(input, axes, 0, workers)
+        if len(found) == 2 and out is None and norm in (0, 1, 2) and input.dtype.kind == "c":
+            # From complex to real along the last of them. The factor comes at
+            # the very end in either case.
+            half = np.empty_like(input)
+            self._lines(self._original.c2c, input, found[0], half, forward, 0)
+            shape = list(input.shape)
+            shape[found[1]] = length
+            made = np.empty(shape, input.real.dtype)
+            self._lines(self._original.c2r, half, found[1], made, length, forward, 0)
+            if norm:
+                count = np.longdouble(made.size)
+                made *= made.dtype.type(1 / (count if norm == 2 else np.sqrt(count)))
+            return made
         return self._original.c2r(input, axes, length, forward, norm, out, workers)
 
 
@@ -136,6 +229,9 @@ def install():
     for name in ("lfilter", "filtfilt", "sosfilt", "sosfiltfilt"):
         patch(scipy.signal, name, _channels)
         patch(_signaltools, name, _channels)  # as decimate and others call it
+    patch(_signaltools, "_sosfilt", _sosfilt)
+    for name in ("lfilter_zi", "sosfilt_zi"):
+        patch(_signaltools, name, _remembered)
     patch(_upfirdn, "_apply", _upfirdn_apply)
     put(_signaltools, "_sigtools", _Sigtools(_signaltools._sigtools))
     put(_fft, "pfft", _Fft(_fft.pfft))

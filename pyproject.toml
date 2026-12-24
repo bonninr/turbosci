@@ -1,6 +1,6 @@
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["scikit-build-core>=0.10", "pybind11>=2.13"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "turbosci"
@@ -13,8 +13,23 @@ dependencies = ["scipy>=1.18,<1.19", "turbonum>=0.2.0"]
 [project.optional-dependencies]
 test = ["pytest"]
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/turbosci"]
+[tool.scikit-build]
+wheel.packages = ["src/turbosci"]
+
+# The C++ runtime goes into the module: nothing to install next to it.
+[tool.scikit-build.cmake.define]
+CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.cibuildwheel]
+skip = ["cp3??t-*", "*-musllinux_*"]
+build-verbosity = 1
+before-test = "pip install {project}/.turbonum"
+test-requires = ["pytest", "pytest-xdist"]
+test-command = "pytest -q -n auto {project}/tests"
+test-environment = { TURBO_THREADS = "4", PYTHONUTF8 = "1" }
+
+[tool.cibuildwheel.macos]
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }

@@ -7,7 +7,7 @@ import scipy.ndimage._interpolation as _interpolation
 import scipy.ndimage._morphology as _morphology
 from turbonum import split, threads
 
-from ._common import MIN_ITEMS, Module, plain, put
+from ._common import MIN_ITEMS, Module, plain, put, spread
 
 # Items times what is read for each of them.
 MIN_READS = 1 << 20
@@ -31,7 +31,7 @@ class _Image(Module):
             # Input and output may be the same memory, and a failed attempt
             # would leave it half done.
             if not np.may_share_memory(input, output) or _finite_job(input, output):
-                if split.pieces(job, split.bounds(input.shape[other])) is not None:
+                if spread(job, input.shape[other], most=input.size // MIN_ITEMS) is not None:
                     return None
         return function(input, *before, axis, output, *after)
 
@@ -149,6 +149,15 @@ class _Image(Module):
         return function(input, zoom, shift, output, order, mode, cval, *after)
 
 
+class _Support(Module):
+    """Filters write all of their output, so it need not be cleared first."""
+
+    def _get_output(self, output, input, shape=None, complex_output=False):
+        if output is None and not complex_output and plain(input) and input.size >= MIN_ITEMS:
+            return np.empty(input.shape if shape is None else shape, dtype=input.dtype)
+        return self._original._get_output(output, input, shape, complex_output)
+
+
 def _exact(start, ranges) -> bool:
     """Whether i + start is (i - lo) + (start + lo) for all i of each range."""
     index = np.arange(ranges[-1][1], dtype=float)
@@ -173,3 +182,5 @@ def install():
     image = _Image(_filters._nd_image)
     for module in (_filters, _interpolation, _morphology):
         put(module, "_nd_image", image)
+    for module in (_filters, _interpolation):
+        put(module, "_ni_support", _Support(module._ni_support))

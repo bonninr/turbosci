@@ -2,11 +2,17 @@
 from __future__ import annotations
 
 import functools
+import threading
 
 import numpy as np
-from turbonum import split
+from turbonum import split, threads
 
+# Items worth a thread.
 MIN_ITEMS = 1 << 16
+# Items of a block that stays in the cache of one core.
+BLOCK_ITEMS = 1 << 16
+# Parts for each thread.
+PARTS = 4
 
 undo: list = []
 
@@ -42,6 +48,66 @@ def other_axis(x, axis, least=MIN_ITEMS):
     if not plain(x) or x.ndim < 2 or x.size < least or type(axis) is not int or not -x.ndim <= axis < x.ndim:
         return None
     return max((i for i in range(x.ndim) if i != axis % x.ndim), key=lambda i: x.shape[i])
+
+
+def share(job, ranges, most=None):
+    """split.pieces for more ranges than threads: a thread takes the next one
+    when it is done, so one that gets its core late does not hold up the rest."""
+    todo = iter(ranges)
+
+    def work(*_):
+        for lo, hi in todo:
+            job(lo, hi)
+
+    return split.pieces(work, split.bounds(len(ranges), most))
+
+
+def spread(job, n, step=1, most=None, parts=PARTS):
+    """job(lo, hi) over n rows on threads, in ranges of whole steps, `parts`
+    of them for each thread or as many as there are. None if left undone."""
+    if most == 0:
+        return None
+    steps = max(1, n // step)
+    count = min(steps, parts * min(threads(), most or n)) if parts else steps
+    cuts = [steps * t // count * step for t in range(count)] + [n]
+    return share(job, list(zip(cuts, cuts[1:])), most)
+
+
+def rows(function, x, axis, least=1):
+    """split.rows for a function that keeps the shape: a block of at least
+    `least` rows at a time, so that results are still in the cache when they
+    go to their place."""
+    n = x.shape[axis]
+    step = max(least, 2, BLOCK_ITEMS * n // x.size)
+    head, lock, made = (slice(None),) * axis, threading.Lock(), []
+
+    def job(lo, hi):
+        place = (*head, slice(lo, hi))
+        part = function(x[place])
+        with lock:
+            if not made:
+                made.append(np.empty_like(part, shape=(*part.shape[:axis], n, *part.shape[axis + 1 :])))
+        if part.shape != made[0][place].shape or part.dtype != made[0].dtype:
+            raise ValueError("not a function of rows")
+        made[0][place] = part
+
+    done = spread(job, n, min(step, max(1, n // threads())), x.size // MIN_ITEMS, parts=None)
+    return None if done is None else made[0]
+
+
+_trusted: dict[str, bool] = {}
+
+
+def trusted(name, same) -> bool:
+    """Whether a loop of our own gives scipy's bits on this machine: same()
+    compares them once. Compilers for other processors may round a * b + c
+    once where ours rounds twice."""
+    if name not in _trusted:
+        try:
+            _trusted[name] = bool(same())
+        except Exception:
+            _trusted[name] = False
+    return _trusted[name]
 
 
 def join(parts, axis):

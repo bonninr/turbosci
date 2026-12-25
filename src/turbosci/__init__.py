@@ -25,13 +25,18 @@ __all__ = ["METRICS", "SPECIAL", "install", "installed", "set_threads", "threads
 def install() -> None:
     """Speeds up scipy in this process.
 
-    special: the functions in SPECIAL. ndimage: filters, interpolation, single
-    passes of binary morphology. spatial: cdist and pdist with the metrics in
-    METRICS, KDTree queries. signal: lfilter, filtfilt, sosfilt, sosfiltfilt,
-    upfirdn and resample_poly over channels, medfilt, medfilt2d, hilbert and
-    fftconvolve. fft: complex and real transforms of matrices.
-    stats: rankdata and the rank tests over rows, gaussian_kde (its logarithm
-    in one and two dimensions). interpolate: linear interp1d, NearestNDInterpolator,
+    special: the functions in SPECIAL, logsumexp, softmax. ndimage: filters,
+    interpolation, morphology, labels. spatial: cdist and pdist with the metrics
+    in METRICS, queries and pairs of KDTree, find_simplex of Delaunay. signal:
+    lfilter, filtfilt, sosfilt, sosfiltfilt, upfirdn and resample_poly over
+    channels, medfilt, medfilt2d, hilbert, fftconvolve, spectra, lombscargle.
+    fft: transforms, dctn and its relatives. sparse: products, sums and
+    conversions of float64 matrices, svds, cg, connected_components, dijkstra.
+    stats: rankdata and the rank tests over rows, gaussian_kde, tukey_hsd,
+    pearsonr, densities and distribution functions at many places. optimize:
+    curve_fit, linear_sum_assignment, differential_evolution. integrate:
+    solve_ivp, simpson. interpolate: linear interp1d, NearestNDInterpolator,
+    LinearNDInterpolator, RBFInterpolator with neighbors, make_smoothing_spline,
     linear RegularGridInterpolator from three dimensions on."""
     if _undo:
         return

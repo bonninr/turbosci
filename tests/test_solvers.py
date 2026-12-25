@@ -357,7 +357,24 @@ def test_filter_without_feedback(dtype):
             for y in (x, odd, x[::-3], x[:300]):
                 check(lambda: signal.lfilter(b, a, y))
         check(lambda: signal.lfilter(b.astype("f4"), 1, x))
+        check(lambda: signal.lfilter(b.astype("f4"), 1, x.astype("f4")))
+        check(lambda: signal.lfilter(b.astype("f4"), np.array([2], "i1"), x.astype("f4")))
         check(lambda: signal.lfilter(b + 1j, 1, x, axis=0))
+        check(lambda: signal.lfilter(b, 1, (x * 50).astype("i8")))
+        check(lambda: signal.lfilter((b * 9).astype("i4"), 2, x))
+        check(lambda: signal.lfilter((b * 9).astype("i4"), 1, (x * 50).astype("i4")))
+
+
+def test_filters_without_feedback_are_taken():
+    """Results alone do not tell which of the two did the work."""
+    from turbosci.signal import _straight
+
+    b, x = rng.normal(size=33), rng.normal(size=9_000)
+    for a in (1, 1.0, [2.0], np.array([2], "i4")):
+        for y in (x, x + 1j, x.astype("f4"), (x * 50).astype("i8")):
+            assert _straight(b, a, y) is not None
+    assert _straight(b.astype("i8"), 1, (x * 50).astype("i8")) is None
+    assert _straight(b, 0, x) is None
 
 
 def test_lombscargle():

@@ -568,7 +568,7 @@ def _straight(b, a, x):
     """lfilter of a line without feedback: numpy's sums of products, a part of
     the line at a time; or None."""
     b, a = np.asarray(b), np.atleast_1d(a)
-    if b.ndim != 1 or a.shape != (1,) or not 1 < b.size <= MOST_WEIGHTS or not all(v.dtype.kind in "fc" and v.dtype.isnative and v.dtype.itemsize <= 16 for v in (b, a, x)):
+    if b.ndim != 1 or a.shape != (1,) or not 1 < b.size <= MOST_WEIGHTS or not all(v.dtype.kind in "biufc" and v.dtype.isnative and v.dtype.itemsize <= 16 for v in (b, a, x)):
         return None
     kind = np.result_type(b, a, x)
     if kind.char not in "fdFD" or not a[0]:

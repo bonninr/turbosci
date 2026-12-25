@@ -374,8 +374,8 @@ bool linear(const Array& values, const std::vector<Array>& grid, const Array& pl
 }
 
 // numpy's straight lines between the points of interp1d, `low` and `high` on
-// either side of them. Returns false for the caller to look at if a place is outside with `strict`, or
-// if the points are not in order.
+// either side of them. Left to the caller (false): a place outside with
+// `strict`, and points that are not in order.
 struct Line {
   const double *at, *value;
   i64 size;
@@ -387,12 +387,9 @@ struct Line {
   Line(const double* at_, const double* value_, i64 size_) : at(at_), value(value_), size(size_) {}
 
   bool set() {
-    if (size < 2 || size > i64{1} << 24) return false;
+    if (size > i64{1} << 24) return false;
     slope.resize(static_cast<std::size_t>(size));
-    for (i64 j = 0; j + 1 < size; ++j) {
-      if (!(at[j] <= at[j + 1])) return false;
-      slope[static_cast<std::size_t>(j)] = (value[j + 1] - value[j]) / (at[j + 1] - at[j]);
-    }
+    for (i64 j = 0; j + 1 < size; ++j) slope[static_cast<std::size_t>(j)] = (value[j + 1] - value[j]) / (at[j + 1] - at[j]);
     const i64 cells = std::clamp<i64>(4 * size, 256, i64{1} << 16);
     low = at[0];
     factor = static_cast<double>(cells) / (at[size - 1] - low);
@@ -416,15 +413,43 @@ struct Line {
   }
 };
 
+// The lines at a batch of places, whose last points at or before them are known.
+template <class Slope>
+TURBO_INLINE void on_lines(const double* at, const double* value, const Slope& slope, const std::int32_t* place, const double* x, i64 count, double* out) {
+  for (i64 k = 0; k < count; ++k) {
+    const std::int32_t j = place[k];
+    out[k] = slope(j) * (x[k] - at[j]) + value[j];
+  }
+  for (i64 k = 0; k < count; ++k) {
+    const std::int32_t j = place[k];
+    if (at[j] == x[k]) {
+      out[k] = value[j];
+    } else if (out[k] != out[k]) {
+      if (x[k] != x[k]) {
+        out[k] = x[k];
+        continue;
+      }
+      out[k] = slope(j) * (x[k] - at[j + 1]) + value[j + 1];
+      if (out[k] != out[k] && value[j] == value[j + 1]) out[k] = value[j];
+    }
+  }
+}
+
+constexpr i64 kBatch = 64;
+
+TURBO_INLINE bool some_odd(const double* x, i64 count, double first, double end) {
+  int odd = 0;  // outside or NaN
+  for (i64 k = 0; k < count; ++k) odd |= !(x[k] >= first) | !(x[k] <= end);
+  return odd;
+}
+
 TURBO_CLONES bool straight_part(const Line& line, const double* x, i64 n, bool strict, double low, double high, double* out) {
-  const double *at = line.at, *value = line.value, *slope = line.slope.data(), end = at[line.size - 1];
+  const double *at = line.at, *slope = line.slope.data(), end = at[line.size - 1];
   const std::int32_t *start = line.start.data(), last = static_cast<std::int32_t>(line.size) - 1;
-  constexpr i64 kBatch = 64;
   std::int32_t place[kBatch];
   for (i64 i = 0; i < n; i += kBatch, x += kBatch, out += kBatch) {
     const i64 count = std::min(kBatch, n - i);
-    int odd = 0;  // outside or NaN
-    for (i64 k = 0; k < count; ++k) odd |= !(x[k] >= line.low) | !(x[k] <= end);
+    const bool odd = some_odd(x, count, line.low, end);
     if (!odd) {
       for (i64 k = 0; k < count; ++k) place[k] = start[line.cell(x[k])];
     } else {
@@ -441,40 +466,81 @@ TURBO_CLONES bool straight_part(const Line& line, const double* x, i64 n, bool s
       for (i64 k = 0; k < count; ++k)
         if (x[k] >= at[place[k]]) place[k] = static_cast<std::int32_t>(std::upper_bound(at + place[k], at + std::min(place[k] + line.steps, last) + 1, x[k]) - at) - 1;
     }
-    for (i64 k = 0; k < count; ++k) {
-      const std::int32_t j = place[k];
-      out[k] = slope[j] * (x[k] - at[j]) + value[j];
-    }
-    for (i64 k = 0; k < count; ++k) {
-      const std::int32_t j = place[k];
-      if (at[j] == x[k]) {
-        out[k] = value[j];
-      } else if (out[k] != out[k]) {
-        if (x[k] != x[k]) {
-          out[k] = x[k];
-          continue;
-        }
-        out[k] = slope[j] * (x[k] - at[j + 1]) + value[j + 1];
-        if (out[k] != out[k] && value[j] == value[j + 1]) out[k] = value[j];
-      }
-    }
+    on_lines(at, line.value, [slope](std::int32_t j) TURBO_LAMBDA { return slope[j]; }, place, x, count, out);
     if (odd)
       for (i64 k = 0; k < count; ++k) out[k] = x[k] < line.low ? low : x[k] > end ? high : out[k];
   }
   return true;
 }
 
+// The same without a table, from each place on to the next: for places in
+// order, and for fewer places than points.
+TURBO_CLONES bool walk_part(const double* at, const double* value, i64 size, const double* x, i64 n, bool strict, double low, double high, double* out) {
+  const double first = at[0], end = at[size - 1];
+  const std::int32_t last = static_cast<std::int32_t>(size) - 1;
+  std::int32_t place[kBatch], j = 0;
+  for (i64 i = 0; i < n; i += kBatch, x += kBatch, out += kBatch) {
+    const i64 count = std::min(kBatch, n - i);
+    const bool odd = some_odd(x, count, first, end);
+    for (i64 k = 0; k < count; ++k) {
+      const double v = x[k];
+      if (odd && !(v >= first && v <= end)) {
+        if (strict && v == v) return false;
+        place[k] = 0;
+        continue;
+      }
+      if (at[j] <= v) {
+        for (int steps = 0; j < last && at[j + 1] <= v; ++j)
+          if (++steps > 8) {
+            j = static_cast<std::int32_t>(std::upper_bound(at + j, at + size, v) - at) - 1;
+            break;
+          }
+      } else {
+        j = static_cast<std::int32_t>(std::upper_bound(at, at + j, v) - at) - 1;
+      }
+      place[k] = j;
+    }
+    // Past the last point there is no line; what is at it gets its value.
+    on_lines(at, value, [=](std::int32_t p) TURBO_LAMBDA {
+      const std::int32_t q = p < last ? p : last - 1;
+      return (value[q + 1] - value[q]) / (at[q + 1] - at[q]);
+    }, place, x, count, out);
+    if (odd)
+      for (i64 k = 0; k < count; ++k) out[k] = x[k] < first ? low : x[k] > end ? high : out[k];
+  }
+  return true;
+}
+
+TURBO_CLONES bool ascends(const double* x, i64 n) {  // n steps
+  int down = 0;
+  for (i64 i = 0; i < n; ++i) down |= !(x[i] <= x[i + 1]);
+  return !down;
+}
+bool in_order(const double* x, i64 n) {
+  std::atomic<bool> good{true};
+  if (n > 1)
+    turbosci::ranges(n - 1, turbosci::parts(n - 1, n / 4), [&](i64 lo, i64 hi) {
+      for (i64 i = lo; good && i < hi; i += 4096)
+        if (!ascends(x + i, std::min<i64>(4096, hi - i))) good = false;
+    });
+  return good;
+}
+
 bool straight(const Array& at, const Array& value, const Array& x, bool strict, double low, double high, Array& out) {
   if (at.ndim() != 1 || value.ndim() != 1 || at.size() != value.size() || x.size() != out.size() || !x.size()) return false;
+  if (at.size() < 2 || at.size() >= std::numeric_limits<std::int32_t>::max()) return false;
   Line line(at.data(), value.data(), at.size());
   const double* from = x.data();
   double* to = out.mutable_data();
   const i64 n = x.size();
   py::gil_scoped_release nogil;
-  if (!line.set()) return false;
+  if (!in_order(line.at, line.size)) return false;
+  const bool walk = line.size > n || in_order(from, n) || !line.set();
   std::atomic<bool> left{false};
   turbosci::ranges(n, turbosci::parts(n, n * 4), [&](i64 lo, i64 hi) {
-    if (!straight_part(line, from + lo, hi - lo, strict, low, high, to + lo)) left = true;
+    if (!(walk ? walk_part(line.at, line.value, line.size, from + lo, hi - lo, strict, low, high, to + lo)
+               : straight_part(line, from + lo, hi - lo, strict, low, high, to + lo)))
+      left = true;
   });
   return !left;
 }
@@ -499,6 +565,7 @@ PYBIND11_MODULE(_core, m) {
   turbosci::add_tree(m);
   turbosci::add_ode(m);
   turbosci::add_fit(m);
+  turbosci::add_smirnov(m);
   turbosci::add_lines(m);
   turbosci::add_steps(m);
   turbosci::add_near(m);

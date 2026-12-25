@@ -1,13 +1,13 @@
 // Least squares after Levenberg and Marquardt, as in MINPACK (lmdif), for a
-// function in Python: the same steps in the same order, so the same bits. With
-// many equations the columns of the matrix lie side by side, and sums that run
-// from the first equation to the last are taken for all of them at once.
+// function in Python: the same steps in the same order, so the same bits. Sums
+// run from the first equation to the last, so a step of one waits for the step
+// before; they are taken for several columns at once.
 #include <Python.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
-#include <optional>
 #include <vector>
 
 #include "arrays.h"
@@ -21,9 +21,7 @@ namespace {
 using py::object;
 
 constexpr double kEps = 2.220446049250313e-16, kTiny = 2.2250738585072014e-308;
-constexpr i64 kWide = 8;       // columns side by side
-constexpr i64 kChunk = 512;    // equations worked on at a time
-constexpr i64 kFewRows = 200;  // equations up to which columns stay as they are
+constexpr i64 kFew = 200;  // numbers whose norm is taken with a look at each
 const double kGiant = std::pow(2.0, 63.5), kDwarf = 0.5 / kGiant;
 
 double squared(double x) { return x * x; }
@@ -66,7 +64,7 @@ TURBO_CLONES bool has_dwarfs(const double* x, i64 n) {
 bool is_usual(double sum, i64 n) { return sum < squared(kGiant / static_cast<double>(n)) * 0.5; }
 
 double norm(i64 n, const double* x) {
-  if (n <= kFewRows) return norm_of_any(n, x);
+  if (n <= kFew) return norm_of_any(n, x);
   double sum = 0;
   for (i64 i = 0; i < n; ++i) sum += x[i] * x[i];
   return is_usual(sum, n) && !has_dwarfs(x, n) ? std::sqrt(sum) : norm_of_any(n, x);
@@ -81,91 +79,181 @@ TURBO_CLONES void divided(const double* x, double by, i64 n, double* out) {
 
 // The matrix of slopes with m rows (equations) and n columns (unknowns), and
 // its triangle R after reflections, with the columns in the order of `pivots`.
+constexpr i64 kTogether = 6;  // columns whose sums take no longer than one
+constexpr i64 kChunk = 32;    // rows, few enough that the processor overlaps the next ones
+
+// sum[k] += v[i] * x[k][i], in the order of i, for K columns at once.
+template <int K>
+TURBO_INLINE void add_products(const double* v, double* const* x, i64 lo, i64 hi, double* sum) {
+  double s[K];
+  for (int k = 0; k < K; ++k) s[k] = sum[k];
+  for (i64 i = lo; i < hi; ++i)
+    for (int k = 0; k < K; ++k) s[k] += v[i] * x[k][i];
+  for (int k = 0; k < K; ++k) sum[k] = s[k];
+}
+template <int K>
+TURBO_INLINE void add_squares(double* const* x, i64 lo, i64 hi, double* sum) {
+  double s[K];
+  for (int k = 0; k < K; ++k) s[k] = sum[k];
+  for (i64 i = lo; i < hi; ++i)
+    for (int k = 0; k < K; ++k) s[k] += x[k][i] * x[k][i];
+  for (int k = 0; k < K; ++k) sum[k] = s[k];
+}
+template <int K>
+TURBO_INLINE void against(double* v, double by, double* const* x, i64 lo, i64 hi, double* sum) {
+  for (i64 i = lo; i < hi; i += kChunk) {
+    const i64 end = std::min(hi, i + kChunk);
+    if (by != 0.0)
+      for (i64 r = i; r < end; ++r) v[r] /= by;
+    if (by != 0.0 && i == lo) v[lo] += 1.0;
+    add_products<K>(v, x, i, end, sum);
+  }
+}
+
+// The sums of the products of v with up to kTogether columns. v is divided by
+// `by` before that and 1 added to its first number, unless `by` is 0.
+TURBO_CLONES void products_with(double* v, double by, double* const* x, i64 count, i64 lo, i64 hi, double* sum) {
+  switch (count) {
+    case 1: return against<1>(v, by, x, lo, hi, sum);
+    case 2: return against<2>(v, by, x, lo, hi, sum);
+    case 3: return against<3>(v, by, x, lo, hi, sum);
+    case 4: return against<4>(v, by, x, lo, hi, sum);
+    case 5: return against<5>(v, by, x, lo, hi, sum);
+    default: return against<6>(v, by, x, lo, hi, sum);
+  }
+}
+void squares_of(double* const* x, i64 count, i64 n, double* sum) {
+  switch (count) {
+    case 1: return add_squares<1>(x, 0, n, sum);
+    case 2: return add_squares<2>(x, 0, n, sum);
+    case 3: return add_squares<3>(x, 0, n, sum);
+    case 4: return add_squares<4>(x, 0, n, sum);
+    case 5: return add_squares<5>(x, 0, n, sum);
+    default: return add_squares<6>(x, 0, n, sum);
+  }
+}
+
+// x[k] -= by[k] * v, and the sum of the squares of column `next` from the
+// second row on, if it is one of them. Returns whether that has dwarfs.
+TURBO_CLONES bool without(const double* v, const double* by, double* const* x, i64 count, i64 lo, i64 hi, i64 next, double* squares) {
+  double s = 0;
+  i64 dwarfs = 0;
+  for (i64 i = lo; i < hi; i += kChunk) {
+    const i64 end = std::min(hi, i + kChunk);
+    for (i64 k = 0; k < count; ++k) {
+      double* to = x[k];
+      const double b = by[k];
+      for (i64 r = i; r < end; ++r) to[r] -= b * v[r];
+    }
+    if (next < 0) continue;
+    const double* of = x[next];
+    const i64 from = std::max(i, lo + 1);
+    for (i64 r = from; r < end; ++r) dwarfs |= static_cast<i64>(std::fabs(of[r]) <= kDwarf) & static_cast<i64>(of[r] != 0.0);
+    for (i64 r = from; r < end; ++r) s += of[r] * of[r];
+  }
+  if (next >= 0) *squares = s;
+  return dwarfs != 0;
+}
+
 class Matrix {
  public:
-  Matrix(i64 m, i64 n, double* columns, int* pivots) : m_(m), n_(n), q_(columns), pivots_(pivots), dwarfs_(z(n), 0) {
-    if (m > kFewRows) wide_.emplace(panels() * kWide * m);
-  }
+  Matrix(i64 m, i64 n, double* columns, int* pivots) : m_(m), n_(n), q_(columns), pivots_(pivots), g_(m), rest_(z(n)), sum_(z(n + 1)), by_(z(n + 1)), x_(z(n + 1)) {}
 
-  void set_column(i64 j, const double* now, const double* before, double h) {
-    if (!wide_) return slopes(now, before, h, m_, q_ + j * m_);
-    dwarfs_[z(j)] = 0;
-    alignas(64) double part[kChunk];
-    for (i64 lo = 0; lo < m_; lo += kChunk) {
-      const i64 count = std::min(kChunk, m_ - lo);
-      slopes(now + lo, before + lo, h, count, part);
-      dwarfs_[z(j)] |= has_dwarfs(part, count);
-      double* to = row(j / kWide, lo) + j % kWide;
-      for (i64 i = 0; i < count; ++i) to[i * kWide] = part[i];
-    }
-  }
+  void set_column(i64 j, const double* now, const double* before, double h) { slopes(now, before, h, m_, q_ + j * m_); }
 
   // The reflections, also of `f`: its first n numbers go to qtf. `size` gets
   // the norms of the columns, `diagonal` that of R. Householder's vectors are
   // left in the columns, with R above them.
   void reflect(const double* f, double* diagonal, double* size, double* qtf) {
-    if (wide_ && reflect_wide(f, diagonal, size, qtf)) return;
-    if (wide_)
-      for (i64 j = 0; j < n_; ++j)
-        for (i64 i = 0; i < m_; ++i) q_[j * m_ + i] = row(j / kWide, i)[j % kWide];
-    reflect_plain(f, diagonal, size, qtf);
+    const i64 m = m_, n = n_;
+    copy_numbers(f, m, g_.get());
+    for (i64 k = 0; k < n; ++k) x_[z(k)] = column(k), pivots_[k] = static_cast<int>(k);
+    std::fill(sum_.begin(), sum_.end(), 0.0);
+    groups(n, [&](i64 lo, i64 count) { squares_of(&x_[z(lo)], count, m, &sum_[z(lo)]); });
+    bool usual = true;
+    for (i64 k = 0; k < n; ++k) {
+      size[k] = diagonal[k] = rest_[z(k)] = is_usual(sum_[z(k)], m) && !has_dwarfs(column(k), m) ? std::sqrt(sum_[z(k)]) : norm_of_any(m, column(k));
+      usual &= std::isfinite(size[k]);
+    }
+    if (!usual) return one_by_one(diagonal, qtf);
+
+    double length = 0;
+    bool known = false;  // whether `length` is that of the next column
+    i64 best = pivot(0, diagonal);
+    for (i64 j = 0; j < n; ++j) {
+      exchange(j, best, diagonal);
+      double* v = column(j);
+      if (!known) length = j ? norm(m - j, v + j) : size[pivots_[0]];
+      known = false;
+      if (length == 0.0) {
+        diagonal[j] = -length;
+        qtf[j] = g_.get()[j];
+        if (j + 1 < n) best = pivot(j + 1, diagonal);
+        continue;
+      }
+      if (v[j] < 0.0) length = -length;
+      const i64 others = n - j;  // the columns after j, and f
+      for (i64 k = 0; k + 1 < others; ++k) x_[z(k)] = column(j + 1 + k);
+      x_[z(others - 1)] = g_.get();
+      std::fill(sum_.begin(), sum_.end(), 0.0);
+      const bool apart = tasks(others) > 1;
+      if (apart) divided(v + j, length, m - j, v + j), v[j] += 1.0;
+      groups(others, [&](i64 lo, i64 count) { products_with(v, lo || apart ? 0.0 : length, &x_[z(lo)], count, j, m, &sum_[z(lo)]); });
+      for (i64 k = 0; k < others; ++k) by_[z(k)] = sum_[z(k)] / v[j];
+      // Row j is known now, and with it the choice of the next column.
+      bool again = false;
+      for (i64 k = j + 1; k < n; ++k) {
+        const double next = column(k)[j] - by_[z(k - j - 1)] * v[j];
+        if (shorter(diagonal[k], next, rest_[z(k)])) again = true, rest_[z(k)] = -1;
+      }
+      qtf[j] = g_.get()[j] - by_[z(others - 1)] * v[j];
+      diagonal[j] = -length;
+      if (j == n - 1) break;
+      if (!again) best = pivot(j + 1, diagonal);
+      const i64 next = again ? -1 : best - j - 1;
+      double squares = 0;
+      std::atomic<bool> dwarfs{false};
+      groups(others, [&](i64 lo, i64 count) {
+        const bool has = next >= lo && next < lo + count;
+        if (without(v, &by_[z(lo)], &x_[z(lo)], count, j, m, has ? next - lo : -1, &squares)) dwarfs = true;
+      });
+      if (again) {
+        for (i64 k = j + 1; k < n; ++k)
+          if (rest_[z(k)] < 0) rest_[z(k)] = diagonal[k] = norm(m - j - 1, column(k) + j + 1);
+        best = pivot(j + 1, diagonal);
+      } else {
+        length = is_usual(squares, m) && !dwarfs ? std::sqrt(squares) : norm_of_any(m - j - 1, column(best) + j + 1);
+        known = true;
+      }
+    }
+    for (i64 j = 0; j < n; ++j) column(j)[j] = diagonal[j];
   }
 
  private:
   static std::size_t z(i64 i) { return static_cast<std::size_t>(i); }
-  i64 panels() const { return n_ / kWide + 1; }  // f is column n
-  double* row(i64 panel, i64 i) { return wide_->get() + (panel * m_ + i) * kWide; }
+  double* column(i64 k) const { return q_ + k * m_; }
 
-  void reflect_plain(const double* f, double* diagonal, double* size, double* qtf) {
-    std::vector<double> rest(z(n_)), g(f, f + m_);
-    double* a = q_;
-    const i64 m = m_, n = n_;
-    for (i64 j = 0; j < n; ++j) size[j] = diagonal[j] = rest[z(j)] = norm(m, a + j * m), pivots_[j] = static_cast<int>(j);
-    for (i64 j = 0; j < n; ++j) {
-      const i64 best = pivot(j, diagonal, [&](i64 k) { return k; });
-      if (best != j) {
-        std::swap_ranges(a + j * m, a + (j + 1) * m, a + best * m);
-        diagonal[best] = diagonal[j], rest[z(best)] = rest[z(j)];
-        std::swap(pivots_[j], pivots_[best]);
-      }
-      double* v = a + j * m;
-      double length = norm(m - j, v + j);
-      if (length == 0.0) {
-        diagonal[j] = -length;
-        continue;
-      }
-      if (v[j] < 0.0) length = -length;
-      divided(v + j, length, m - j, v + j);
-      v[j] += 1.0;
-      for (i64 k = j + 1; k < n; ++k) {
-        double* x = a + k * m;
-        double sum = 0.0;
-        for (i64 i = j; i < m; ++i) sum += v[i] * x[i];
-        const double by = sum / v[j];
-        for (i64 i = j; i < m; ++i) x[i] -= by * v[i];
-        if (shorter(diagonal[k], x[j], rest[z(k)])) rest[z(k)] = diagonal[k] = norm(m - j - 1, x + j + 1);
-      }
-      diagonal[j] = -length;
-    }
-    for (i64 j = 0; j < n; ++j) {
-      double* v = a + j * m;
-      if (v[j] != 0.0) {
-        double sum = 0.0;
-        for (i64 i = j; i < m; ++i) sum += v[i] * g[z(i)];
-        const double by = -sum / v[j];
-        for (i64 i = j; i < m; ++i) g[z(i)] += v[i] * by;
-      }
-      v[j] = diagonal[j];
-      qtf[j] = g[z(j)];
-    }
+  // f(first, count) for `columns` columns, a few at a time.
+  i64 tasks(i64 columns) const { return m_ >= 1 << 14 ? (columns + kTogether - 1) / kTogether : 1; }
+  template <class F>
+  void groups(i64 columns, F&& f) const {
+    const i64 count = (columns + kTogether - 1) / kTogether;
+    const auto one = [&](i64 t) { f(t * kTogether, std::min(kTogether, columns - t * kTogether)); };
+    if (tasks(columns) > 1) return parallel(count, one);
+    for (i64 t = 0; t < count; ++t) one(t);
   }
 
-  template <class At>
-  i64 pivot(i64 j, const double* diagonal, At&& at) const {
+  i64 pivot(i64 j, const double* diagonal) const {
     i64 best = j;
     for (i64 k = j; k < n_; ++k)
-      if (diagonal[at(k)] > diagonal[at(best)]) best = k;
+      if (diagonal[k] > diagonal[best]) best = k;
     return best;
+  }
+  void exchange(i64 j, i64 best, double* diagonal) {
+    if (best == j) return;
+    std::swap_ranges(column(j), column(j) + m_, column(best));
+    diagonal[best] = diagonal[j], rest_[z(best)] = rest_[z(j)];
+    std::swap(pivots_[j], pivots_[best]);
   }
   // The norm of a column without its next number; whether it lost so much
   // that it has to be taken again.
@@ -176,118 +264,50 @@ class Matrix {
     return 0.05 * squared(diagonal / rest) <= kEps;
   }
 
-  // The same with the columns side by side, by their numbers before any
-  // exchange. False if there are numbers that are not finite; the columns are
-  // as before then.
-  bool reflect_wide(const double* f, double* diagonal, double* size, double* qtf) {
-    const auto& loop = loops();
-    const i64 m = m_, n = n_, count = panels();
-    const i64 threads = m >= 1 << 14 ? count : 1;
-    const auto each = [&](auto&& job) {
-      if (threads > 1) return parallel(count, job);
-      for (i64 p = 0; p < count; ++p) job(p);
-    };
-    for (i64 i = 0; i < m; ++i) row(n / kWide, i)[n % kWide] = f[i];
-    std::vector<double> sum(z(count * kWide)), by(z(count * kWide)), rest(z(n)), size_now(z(n)), triangle(z(n * n));
-    for (i64 k = n + 1; k < count * kWide; ++k)
-      for (i64 i = 0; i < m; ++i) row(k / kWide, i)[k % kWide] = 0;
-    each([&](i64 p) { loop.squares(row(p, 0), m, &sum[z(p * kWide)]); });
-    for (i64 k = 0; k < n; ++k) {
-      size[k] = is_usual(sum[z(k)], m) && !dwarfs_[z(k)] ? std::sqrt(sum[z(k)]) : norm_of_any(m, row(k / kWide, 0) + k % kWide, kWide);
-      if (!std::isfinite(size[k])) return false;
-      size_now[z(k)] = rest[z(k)] = size[k], pivots_[k] = static_cast<int>(k);
-    }
-    const auto column = [&](i64 k) { return static_cast<i64>(pivots_[k]); };
-    const auto take = [&](i64 k, i64 from, double* to) {
-      const double* x = row(k / kWide, 0) + k % kWide;
-      for (i64 i = from; i < m; ++i) to[i] = x[i * kWide];
-    };
-
-    bool taken = false;  // whether the next column is in its place, with `length`
-    double length = 0;
-    i64 best = pivot(0, size_now.data(), column);
+  // The same with one column after the other, where not all numbers are finite.
+  void one_by_one(double* diagonal, double* qtf) {
+    const i64 m = m_, n = n_;
+    double* g = g_.get();
     for (i64 j = 0; j < n; ++j) {
-      std::swap(pivots_[j], pivots_[best]);
-      const i64 own = column(j);
-      double* v = q_ + j * m;
-      if (!taken) take(own, j, v), length = j ? norm(m - j, v + j) : size[own];
-      taken = false;
+      exchange(j, pivot(j, diagonal), diagonal);
+      double* v = column(j);
+      double length = norm(m - j, v + j);
       if (length == 0.0) {
         diagonal[j] = -length;
-        for (i64 k = j; k < n; ++k) triangle[z(column(k) * n + j)] = row(column(k) / kWide, j)[column(k) % kWide];
-        qtf[j] = row(n / kWide, j)[n % kWide];
-        best = j + 1 < n ? pivot(j + 1, size_now.data(), column) : 0;
         continue;
       }
       if (v[j] < 0.0) length = -length;
-      std::fill(sum.begin(), sum.end(), 0.0);
-      if (threads > 1) divided(v + j, length, m - j, v + j), v[j] += 1.0;
-      each([&](i64 p) {
-        for (i64 lo = j; lo < m; lo += kChunk) {
-          const i64 rows = std::min(kChunk, m - lo);
-          if (threads == 1 && p == 0) {
-            divided(v + lo, length, rows, v + lo);
-            if (lo == j) v[j] += 1.0;
-          }
-          loop.against(v + lo, row(p, lo), rows, &sum[z(p * kWide)]);
-        }
-      });
-      for (std::size_t k = 0; k < sum.size(); ++k) by[k] = sum[k] / v[j];
-      // Row j is ready, and with it the choice of the next column.
-      bool again = false;
-      const auto after = [&](i64 k) { return row(k / kWide, j)[k % kWide] - by[z(k)] * v[j]; };
+      divided(v + j, length, m - j, v + j);
+      v[j] += 1.0;
       for (i64 k = j + 1; k < n; ++k) {
-        const i64 c = column(k);
-        const double next = after(c);
-        triangle[z(c * n + j)] = next;
-        if (shorter(size_now[z(c)], next, rest[z(c)])) again = true, rest[z(c)] = -1;
+        double* x = column(k);
+        double sum = 0.0;
+        for (i64 i = j; i < m; ++i) sum += v[i] * x[i];
+        const double by = sum / v[j];
+        for (i64 i = j; i < m; ++i) x[i] -= by * v[i];
+        if (shorter(diagonal[k], x[j], rest_[z(k)])) rest_[z(k)] = diagonal[k] = norm(m - j - 1, x + j + 1);
       }
-      qtf[j] = after(n);
       diagonal[j] = -length;
-      if (j == n - 1) break;
-      if (!again) best = pivot(j + 1, size_now.data(), column);
-      const i64 following = again ? -1 : column(best);
-      double squares = 0;
-      std::vector<char> small(z(count), 0);
-      each([&](i64 p) {
-        const bool has = following >= 0 && following / kWide == p;
-        double spare[kChunk], lost = 0;
-        for (i64 lo = j; lo < m; lo += kChunk) {
-          const i64 rows = std::min(kChunk, m - lo);
-          double* line = has ? q_ + (j + 1) * m + lo : spare;
-          // Row j itself is not part of the next column.
-          const i64 skip = lo == j;
-          if (skip) loop.without(v + lo, &by[z(p * kWide)], row(p, lo), 1, 0, line, &lost);
-          loop.without(v + lo + skip, &by[z(p * kWide)], row(p, lo + skip), rows - skip, has ? following % kWide : 0, line + skip, has ? &squares : &lost);
-          if (has) small[z(p)] |= has_dwarfs(line + skip, rows - skip);
-        }
-      });
-      if (again) {
-        std::vector<double> x(z(m));
-        for (i64 k = j + 1; k < n; ++k)
-          if (rest[z(column(k))] < 0) {
-            take(column(k), j + 1, x.data());
-            rest[z(column(k))] = size_now[z(column(k))] = norm(m - j - 1, x.data() + j + 1);
-          }
-        best = pivot(j + 1, size_now.data(), column);
-      } else {
-        const double* line = q_ + (j + 1) * m + j + 1;
-        length = is_usual(squares, m) && !small[z(following / kWide)] ? std::sqrt(squares) : norm_of_any(m - j - 1, line);
-        taken = true;
-      }
     }
     for (i64 j = 0; j < n; ++j) {
-      for (i64 i = 0; i < j; ++i) q_[j * m + i] = triangle[z(column(j) * n + i)];
-      q_[j * m + j] = diagonal[j];
+      double* v = column(j);
+      if (v[j] != 0.0) {
+        double sum = 0.0;
+        for (i64 i = j; i < m; ++i) sum += v[i] * g[i];
+        const double by = -sum / v[j];
+        for (i64 i = j; i < m; ++i) g[i] += v[i] * by;
+      }
+      v[j] = diagonal[j];
+      qtf[j] = g[j];
     }
-    return true;
   }
 
   i64 m_, n_;
   double* q_;
   int* pivots_;
-  std::vector<char> dwarfs_;
-  std::optional<Held> wide_;
+  Held g_;
+  std::vector<double> rest_, sum_, by_;
+  std::vector<double*> x_;
 };
 
 // Solves R z = Q'f with the rows of a diagonal matrix below R. What is under

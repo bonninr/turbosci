@@ -2,6 +2,7 @@
 stft and ShortTimeFFT."""
 from __future__ import annotations
 
+import builtins
 import sys
 import warnings
 
@@ -12,7 +13,7 @@ import scipy.signal._short_time_fft as _short_time_fft
 import scipy.signal._spectral_py as _spectral_py
 
 from . import _core
-from ._common import patch, trusted
+from ._common import patch, put, trusted
 
 # Numbers of all segments that are worth our own way.
 MIN_SEGMENTS = 1 << 12
@@ -22,13 +23,14 @@ WORTH = 1 << 16
 NUMBERS, SQUARES, SCALED_NUMBERS, SCALED_SQUARES, AVERAGES = range(5)
 
 
-def _fits(x, window, n, alone=False) -> bool:
-    """Whether they are real signals and a window of double precision."""
+def _fits(x, window, n, count, alone=False) -> bool:
+    """Whether they are real signals and a window of double precision, and
+    `count` segments of each signal are worth it."""
     return (
         all(type(a) is np.ndarray and a.dtype == np.float64 and a.dtype.isnative for a in (x, window))
         and window.ndim == 1
         and 0 < len(window) <= n
-        and _core.has_fourier(n, True, alone)
+        and _core.has_segments(n, alone, count * (x.size // x.shape[-1]))
     )
 
 
@@ -69,12 +71,14 @@ def _slices(self, x, detr, p0, p1, k_offset, padding, axis, made):
     if self.fft_mode != "onesided" or self.phase_shift is not None or type(axis) is not int or not -x.ndim <= axis < x.ndim:
         return None
     n, w = x.shape[axis], self.m_num
-    if n < w - self.m_num_mid or not _fits(x, self.win, self.mfft, x.ndim == 1):
+    if n < w - self.m_num_mid or x.size < MIN_SEGMENTS or x.dtype != np.float64:
         return None
-    if x.ndim > 1:
-        x = np.moveaxis(x, axis, -1)
     p0, p1 = self.p_range(n, p0, p1)
     count = p1 - p0
+    if x.ndim > 1:
+        x = np.moveaxis(x, axis, -1)
+    if not _fits(x, self.win, self.mfft, count, x.ndim == 1):
+        return None
     first = p0 * self.hop - self.m_num_mid + k_offset
     if not _worth(x, w, count):
         return None
@@ -134,6 +138,30 @@ def _told(original, *args, **kwargs):
     return made
 
 
+def _silent(x, y, window, nperseg, axis) -> bool:
+    """Whether scipy has nothing to say about these: real signals that are as
+    long as a segment."""
+    if any(type(a) is not np.ndarray or a.dtype.kind not in "biuf" for a in (x, y)) or type(axis) is not int or not -x.ndim <= axis < x.ndim:
+        return False
+    size = (256 if nperseg is None else nperseg) if isinstance(window, (str, tuple)) else 0
+    return type(size) is int and size <= x.shape[axis]
+
+
+def _sum(x, /, start=0):
+    """Python's sum, with a loop of our own for the numbers of a window."""
+    if type(x) is np.ndarray and x.ndim == 1 and x.dtype == np.float64 and x.size and type(start) is int and start == 0:
+        made = np.float64(_core.plain_sum(np.ascontiguousarray(x)))
+        if np.isfinite(made):
+            return made
+    return builtins.sum(x, start)
+
+
+def _all(x, /):
+    if type(x) is np.ndarray and x.ndim == 1 and x.size > 64 and x.dtype == bool and x[0]:
+        return bool(x.all())
+    return builtins.all(x)
+
+
 def _csd(original):
     """welch, that is csd of a real signal with itself, and the mean over all
     segments."""
@@ -154,7 +182,7 @@ def _csd(original):
         if any(type(k) is not int for k in (nperseg, nfft, noverlap)) or nperseg != len(win) or not 1 < nperseg <= min(n, nfft) or not 0 <= noverlap < nperseg:
             return None
         count = (n - noverlap) // (nperseg - noverlap)
-        if not _fits(x, win, nfft, x.ndim == 1) or not _worth(x, nperseg, count):
+        if not _fits(x, win, nfft, count, x.ndim == 1) or not _worth(x, nperseg, count):
             return None
         slices = _short_time_fft.ShortTimeFFT(win, nperseg - noverlap, fs, fft_mode="onesided", mfft=nfft, scale_to={"spectrum": "magnitude", "density": "psd"}[scaling], phase_shift=None)
         found = _slices(slices, x, None if detrend is False else detrend, 0, count, nperseg // 2, "zeros", axis, AVERAGES)
@@ -167,6 +195,8 @@ def _csd(original):
                 found = own(x, fs, window, nperseg, noverlap, nfft, detrend, scaling, axis)
                 if found is not None:
                     return found
+        if _silent(x, y, window, nperseg, axis):
+            return original(x, y, fs, window, nperseg, noverlap, nfft, detrend, return_onesided, scaling, axis, average)
         return _told(original, x, y, fs, window, nperseg, noverlap, nfft, detrend, return_onesided, scaling, axis, average)
 
     return csd
@@ -187,10 +217,11 @@ def _helper(original):
         win, nperseg = _spectral_py._triage_segments(window, nperseg, input_length=x.shape[-1])
         nfft = nperseg if nfft is None else nfft
         noverlap = nperseg // 2 if noverlap is None else noverlap
-        if type(nfft) is not int or type(noverlap) is not int or not 0 <= noverlap < nperseg <= nfft or nperseg < 2 or not _fits(x, win, nfft):
+        if type(nfft) is not int or type(noverlap) is not int or not 0 <= noverlap < nperseg <= nfft or nperseg < 2:
             return None
         step = nperseg - noverlap
-        if not _worth(x, nperseg, (x.shape[-1] - noverlap) // step):
+        count = (x.shape[-1] - noverlap) // step
+        if not _fits(x, win, nfft, count) or not _worth(x, nperseg, count):
             return None
         if boundary is not None:
             if boundary != "zeros":
@@ -226,12 +257,16 @@ def _helper(original):
                 found = own(x, fs, window, nperseg, noverlap, nfft, detrend, scaling, axis, mode, boundary, padded)
                 if found is not None:
                     return found
+        if _silent(x, y, window, nperseg, axis):
+            return original(x, y, fs, window, nperseg, noverlap, nfft, detrend, return_onesided, scaling, axis, mode, boundary, padded)
         return _told(original, x, y, fs, window, nperseg, noverlap, nfft, detrend, return_onesided, scaling, axis, mode, boundary, padded)
 
     return _spectral_helper
 
 
 def install():
+    put(_short_time_fft, "sum", _sum)
+    put(_short_time_fft, "all", _all)
     for module in (scipy.signal, _spectral_py):
         patch(module, "csd", _csd)
     patch(_short_time_fft.ShortTimeFFT, "stft_detrend", _stft_detrend)

@@ -19,8 +19,10 @@ from ._common import MIN_ITEMS, Module, patch, plain, put, spread_onto, trusted
 MIN_READS = 1 << 20
 MIN_POINTS = 1 << 18
 MIN_ROW = 1 << 6
-# Items worth the way to our own loops, and the comparison before their first use.
+# Items worth the way to our own loops, those of filters along an axis, and the
+# comparison before their first use.
 MIN_OWN = 1 << 10
+MIN_LINES = 1 << 12
 WORTH = 1 << 16
 # Of the splines of each order, as scipy.ndimage has them.
 _POLES = {
@@ -74,7 +76,7 @@ class _Image(Module):
         waiting = getattr(_waiting, "filter", None)
         if waiting:
             _waiting.filter = ()
-        if not _own(x) or type(output) is not np.ndarray or output.dtype != x.dtype:
+        if x.size < MIN_LINES or not _own(x) or type(output) is not np.ndarray or output.dtype != x.dtype:
             self._catch_up(waiting)
             return False
         function = getattr(self._original, name)
@@ -117,7 +119,8 @@ class _Image(Module):
         the arrays in between: the first one waits for the second."""
 
         def wrapper(*args, **kwargs):
-            if getattr(_waiting, "filter", None) is not None:
+            small = args and type(args[0]) is np.ndarray and args[0].size < MIN_LINES
+            if small or getattr(_waiting, "filter", None) is not None:
                 return function(*args, **kwargs)
             _waiting.filter = ()
             try:
@@ -146,20 +149,22 @@ class _Image(Module):
         return function(input, *before, axis, output, *after)
 
     def correlate1d(self, input, weights, axis, output, *after):
-        if input.size < MIN_OWN and getattr(_waiting, "filter", None) is None:
+        if input.size < MIN_LINES and getattr(_waiting, "filter", None) is None:
             return self._original.correlate1d(input, weights, axis, output, *after)
         if len(after) == 3 and self._alone("correlate1d", "correlate", weights, input, axis, output, *after):
             return None
         return self._lines(self._original.correlate1d, input, (weights,), axis, output, after)
 
     def uniform_filter1d(self, input, size, axis, output, *after):
-        if input.size < MIN_OWN and getattr(_waiting, "filter", None) is None:
+        if input.size < MIN_LINES and getattr(_waiting, "filter", None) is None:
             return self._original.uniform_filter1d(input, size, axis, output, *after)
         if len(after) == 3 and self._alone("uniform_filter1d", "uniform", size, input, axis, output, *after):
             return None
         return self._lines(self._original.uniform_filter1d, input, (size,), axis, output, after)
 
     def min_or_max_filter1d(self, input, size, axis, output, *after):
+        if input.size < MIN_LINES and getattr(_waiting, "filter", None) is None:
+            return self._original.min_or_max_filter1d(input, size, axis, output, *after)
         if len(after) == 4 and self._alone("min_or_max_filter1d", "minimum" if after[3] else "maximum", size, input, axis, output, *after):
             return None
         return self._lines(self._original.min_or_max_filter1d, input, (size,), axis, output, after)
@@ -392,7 +397,7 @@ class _Support(Module):
     """Filters write all of their output, so it need not be cleared first."""
 
     def _get_output(self, output, input, shape=None, complex_output=False):
-        if not complex_output and plain(input) and input.size >= MIN_ITEMS and (output is None or output is np.float64 or output is np.float32):
+        if input.size >= MIN_ITEMS and not complex_output and plain(input) and (output is None or output is np.float64 or output is np.float32):
             return np.empty(input.shape if shape is None else shape, dtype=input.dtype if output is None else output)
         return self._original._get_output(output, input, shape, complex_output)
 

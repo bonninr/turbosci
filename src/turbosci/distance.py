@@ -10,7 +10,7 @@ import scipy.spatial.distance as _distance
 from turbonum import split, threads
 
 from . import _core
-from ._common import patch, plain, trusted
+from ._common import patch, plain, trusted, undo
 
 # Metrics that look at one pair of rows at a time and take no parameter that
 # scipy would work out from all rows.
@@ -165,16 +165,17 @@ def _near_agrees(tree_type) -> bool:
             if left is None or len(left) > len(x) // 2:
                 return False
             some = np.delete(np.arange(len(x)), left)
-            if any(a.reshape(-1, k)[some].tobytes() != b[some].tobytes() for a, b in zip(_plain_tree.query(tree, x, k), made)):
+            if any(a.reshape(-1, k)[some].tobytes() != b[some].tobytes() for a, b in zip(_PLAIN["query"](tree, x, k), made)):
                 return False
         found = np.empty(len(x), object)
         left = _core.near_within(tree.data, x, np.full(len(x), 0.1), found)
-        if left is None or any(a != b for i, (a, b) in enumerate(zip(_plain_tree.query_ball_point(tree, x, 0.1).tolist(), found)) if i not in left):
+        if left is None or any(a != b for i, (a, b) in enumerate(zip(_PLAIN["query_ball_point"](tree, x, 0.1).tolist(), found)) if i not in left):
             return False
     return True
 
 
 _plain_tree = scipy.spatial.cKDTree
+_PLAIN = {name: getattr(_plain_tree, name) for name in ("query", "query_ball_point")}
 
 
 def _overflows(tree, x, r=None, p=2.0, *_, **__) -> bool:
@@ -187,16 +188,18 @@ def _overflows(tree, x, r=None, p=2.0, *_, **__) -> bool:
         return not np.isfinite(2.0 * tree.m * np.float64(extent) ** p)
 
 
-def _query(own, raises=lambda *args, **kwargs: False):
-    """KDTree queries in a grid of cells. The others have a parameter for the
-    number of threads; it counts when not given."""
+def _query(own, raises=lambda *args, **kwargs: False, tree_type=scipy.spatial.KDTree):
+    """Queries of a KDTree or cKDTree in a grid of cells. The others have a
+    parameter for the number of threads; it counts when not given."""
 
     def make(original):
         def wrapper(self, x, *args, **kwargs):
             if type(x) is not np.ndarray or x.ndim < 2 or x.size < MIN_QUERIES * x.shape[-1] or split.in_worker():
                 return original(self, x, *args, **kwargs)
+            if tree_type is _plain_tree and type(self) is not _plain_tree:  # a KDTree, which has been here before
+                return original(self, x, *args, **kwargs)
             try:
-                if type(self) is scipy.spatial.KDTree and trusted("tree", lambda: _near_agrees(_plain_tree), len(x), 2 * MIN_QUERIES):
+                if type(self) is tree_type and trusted("tree", lambda: _near_agrees(_plain_tree), len(x), 2 * MIN_QUERIES):
                     found = own(self, functools.partial(original, self), x, *args, **kwargs)
                     if found is not None:
                         return found
@@ -212,9 +215,18 @@ def _query(own, raises=lambda *args, **kwargs: False):
     return make
 
 
+def _put_method(name, make):
+    """A method of cKDTree, a type of C code."""
+    original = _PLAIN[name]
+    _core.put_method(_plain_tree, name, functools.wraps(original)(make(original)))
+    undo.append(lambda: _core.put_method(_plain_tree, name, original))
+
+
 def install():
     pairs = _distance.cdist
     patch(_distance, "cdist", _cdist)
     patch(_distance, "pdist", lambda original: _pdist(original, pairs))
     patch(scipy.spatial.KDTree, "query", _query(nearest))
     patch(scipy.spatial.KDTree, "query_ball_point", _query(_within, _overflows))
+    _put_method("query", _query(nearest, tree_type=_plain_tree))
+    _put_method("query_ball_point", _query(_within, _overflows, _plain_tree))

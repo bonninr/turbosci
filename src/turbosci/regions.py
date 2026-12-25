@@ -244,10 +244,22 @@ def _centres(original):
     return wrapper
 
 
+def _boxes(original):
+    def wrapper(input, max_label=0):
+        if type(input) is np.ndarray and input.size >= MIN_POINTS and input.dtype.char in "ilq" and input.flags.c_contiguous and type(max_label) is int:
+            found = _core.boxes(input, max_label if max_label > 0 else int(input.max()))
+            if found is not None:
+                return found
+        return original(input, max_label)
+
+    return wrapper
+
+
 def install():
     for module, name, make in (
         (_measurements, "label", _numbered),
         (_measurements, "center_of_mass", _centres),
+        (_measurements, "find_objects", _boxes),
         (_morphology, "distance_transform_edt", _distances),
     ):
         patch(module, name, make)

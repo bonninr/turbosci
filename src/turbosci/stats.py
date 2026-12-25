@@ -7,6 +7,7 @@ import numpy as np
 import scipy.stats
 import scipy.stats._correlation as _correlation
 import scipy.stats._kde as _kde
+import scipy.stats._ksstats as _ksstats
 import scipy.stats._mannwhitneyu as _mannwhitneyu
 import scipy.stats._morestats as _morestats
 import scipy.stats._resampling as _resampling
@@ -17,15 +18,19 @@ from scipy.linalg.blas import dtrsm
 from turbonum import split
 
 from . import _core
-from ._common import join, other_axis, patch, plain, put, rows, trusted
+from ._common import Module, join, other_axis, patch, plain, put, rows, trusted
 
 MIN_PAIRS = 1 << 18
 SOLVES = 1 << 8
 MIN_RANKS = 1 << 10
 MIN_MOMENTS = 1 << 10
 MIN_DRAWS = 1 << 15
+MIN_TERMS = 200
+WORTH_TERMS = 5000
 # Items worth the comparison before the first use of a loop.
 WORTH = 1 << 16
+
+_NUMBERS = (int, float, np.integer, np.floating)
 
 
 def _own_ranks(x, method, return_sorted=False, return_ties=False, xp=None):
@@ -75,7 +80,7 @@ def _ranks(original):
     and the ties, some of them None."""
 
     def wrapper(x, method, *args, **kwargs):
-        if trusted("ranks", lambda: _ranks_agree(original), x.size, WORTH):
+        if x.size >= MIN_RANKS and trusted("ranks", lambda: _ranks_agree(original), x.size, WORTH):
             found = _own_ranks(x, method, *args, **kwargs)
             if found is not None:
                 return found
@@ -339,7 +344,24 @@ def _bootstrap_resample(original):
     return wrapper
 
 
+class _Functions(Module):
+    """scipy.special for the tests after Kolmogorov and Smirnov."""
+
+    def _agrees(self):
+        return all(_core.smirnov(n, x) == self._original.smirnov(n, x) for n, x in ((300.0, 0.05), (1000.0, 0.02), (1000.0, 0.0605), (2500.0, 0.0123)))
+
+    def smirnov(self, n, x, *args, **kwargs):
+        if not args and not kwargs and isinstance(n, _NUMBERS) and isinstance(x, _NUMBERS) and n >= MIN_TERMS and trusted("smirnov", self._agrees, n, WORTH_TERMS):
+            found = _core.smirnov(float(n), float(x))
+            if found == found:
+                return np.float64(found)
+        return self._original.smirnov(n, x, *args, **kwargs)
+
+
 def install():
+    alike = Module(_ksstats.scipy)
+    alike.special = _Functions(_ksstats.scipy.special)
+    put(_ksstats, "scipy", alike)
     patch(_resampling, "_bootstrap_resample", _bootstrap_resample)
     patch(_stats_py, "_moment", _moment)
     patch(scipy.stats, "rankdata", _rankdata)

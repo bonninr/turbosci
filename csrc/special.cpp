@@ -4,6 +4,8 @@
 // the floating point flags when done, so these loops leave none either.
 #include "special.h"
 
+#include <pybind11/numpy.h>
+
 #include <algorithm>
 #include <array>
 #include <cfenv>
@@ -180,11 +182,27 @@ int import_numpy() {
   return 0;
 }
 
+// Puts a method into a type of C code, which Python does not let us do.
+void put_method(const py::type& type, const py::str& name, const py::object& method) {
+  auto* t = reinterpret_cast<PyTypeObject*>(type.ptr());
+  const auto methods = py::reinterpret_steal<py::object>(PyType_GetDict(t));
+  if (!methods || PyDict_SetItem(methods.ptr(), name.ptr(), method.ptr()) != 0) throw py::error_already_set();
+  PyType_Modified(t);
+}
+
 }  // namespace
 
 void add_special(py::module_& m) {
   if (import_numpy() != 0) throw py::error_already_set();
   m.def("special_start", &special_start, py::arg("ufunc"));
+  // The sum of numbers one after the other, as Python's own.
+  m.def("plain_sum", [](const py::array_t<double, py::array::c_style>& x) {
+    double sum = 0.0;
+    const double* from = x.data();
+    for (py::ssize_t i = 0; i < x.size(); ++i) sum += from[i];
+    return sum;
+  }, py::arg("x").noconvert());
+  m.def("put_method", &put_method, py::arg("type"), py::arg("name"), py::arg("method"));
   m.def("special_stop", &special_stop, py::arg("ufunc"));
 }
 

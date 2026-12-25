@@ -28,6 +28,7 @@ namespace {
 
 constexpr i64 kWhole = 10000;  // longer ones are worked on as two shorter ones
 constexpr i64 kLongest = i64{1} << 26;
+constexpr i64 kShare = i64{1} << 16;  // work, some 15 microseconds of it, for each task
 
 // The n-th roots of unity, as products of two from tables.
 class Roots {
@@ -153,8 +154,19 @@ struct Plan {
   }
   static bool halves_it(i64 n, bool alone) { return n % 2 == 0 && (n > kWhole || (n > 1000 && ((alone && n % 8 == 0) || !only_factors(n, true)))); }
 
+  // Whether so many lines are worth it: short ones go side by side, and one of
+  // them alone takes as long as all that there is room for.
+  static bool pays(i64 n, bool real, bool alone, i64 lines) {
+    const bool halved = real && halves_it(n, alone);
+    return lines > 1 || apart(n, real, alone) || ((halved || !real) && (halved ? n / 2 : n) > kWhole);
+  }
+
   // A long array of complex numbers with no other axes is a table whose rows
   // and columns are transformed as arrays of their own.
+  // Whether `segments` below takes them.
+  static bool cuts(i64 n, bool alone, i64 lines) {
+    return fits(n, true, alone) && (halves_it(n, alone) ? n / 2 : n) <= kWhole && (lines > 1 || !alone);
+  }
   static bool apart(i64 n, bool real, bool alone) { return !real && alone && n >= 131072 && parts_of(n).first >= 16; }
   static std::pair<i64, i64> parts_of(i64 n) {
     const auto factors = primes(n);
@@ -307,7 +319,7 @@ bool long_line(const Plan& p, const double* x, bool ahead, double factor, double
   const Roots& roots = p.halved ? *p.halves : *p.roots;
   std::atomic<bool> right{true};
   const i64 columns = (two + w - 1) / w, rows = (one + w - 1) / w;
-  ranges(columns, parts(columns, work), [&](i64 lo, i64 hi) {
+  ranges(columns, parts(columns, work, kShare), [&](i64 lo, i64 hi) {
     const Bench bench(2 * one);
     const double* from[kMostWays];
     for (i64 c = lo; c < hi; ++c) {
@@ -318,7 +330,7 @@ bool long_line(const Plan& p, const double* x, bool ahead, double factor, double
       f.twist(made, one, at, lines, roots.view(), ahead, p.as_table, held + 2 * at, two);
     }
   });
-  ranges(rows, parts(rows, work), [&](i64 lo, i64 hi) {
+  ranges(rows, parts(rows, work, kShare), [&](i64 lo, i64 hi) {
     const Bench bench(2 * two);
     const double* from[kMostWays];
     double* to[kMostWays];
@@ -343,7 +355,7 @@ bool long_line(const Plan& p, const double* x, bool ahead, double factor, double
 template <class F>
 void folded(i64 half, F&& f) {
   const i64 pairs = half / 2;
-  ranges(pairs, parts(pairs, 16 * pairs), [&](i64 lo, i64 hi) { f(lo + 1, hi + 1); });
+  ranges(pairs, parts(pairs, 16 * pairs, kShare), [&](i64 lo, i64 hi) { f(lo + 1, hi + 1); });
 }
 
 bool long_real(const Task& t, const double* x, double* y, double* held) {
@@ -452,7 +464,7 @@ py::object fourier(const py::array& x, int axis, py::array& y, bool forward, dou
     const py::gil_scoped_release free;
     const i64 work = 8 * lines * n;
     if (limit > 0) {
-      ranges(lines, parts(lines, work), [&](i64 lo, i64 hi) {
+      ranges(lines, parts(lines, work, kShare), [&](i64 lo, i64 hi) {
         for (i64 l = lo; l < hi && right; ++l) {
           const double* a;
           double* b;
@@ -472,7 +484,7 @@ py::object fourier(const py::array& x, int axis, py::array& y, bool forward, dou
         if (!(real ? long_real(task, a, b, held) : long_line(*plan, a, forward, factor, b, held))) right = false;
       };
       if (lines >= api().threads()) {
-        ranges(lines, parts(lines, work), [&](i64 lo, i64 hi) {
+        ranges(lines, parts(lines, work, kShare), [&](i64 lo, i64 hi) {
           const Held held(2 * plan->inner);
           for (i64 l = lo; l < hi && right; ++l) line(l, held.get());
         });
@@ -482,7 +494,7 @@ py::object fourier(const py::array& x, int axis, py::array& y, bool forward, dou
       }
     } else {
       const i64 ways = loops().fourier.ways, groups = (lines + ways - 1) / ways;
-      ranges(groups, parts(groups, work), [&](i64 lo, i64 hi) {
+      ranges(groups, parts(groups, work, kShare), [&](i64 lo, i64 hi) {
         const Bench bench(n * (real ? 1 : 2) + 2);
         const double* a[kMostWays];
         double* b[kMostWays];
@@ -557,7 +569,7 @@ struct Lines {
   void copy(i64 at, i64 many, double* to) const {
     const i64 given = std::min(many, n);
     const double* from = data + at;
-    ranges(many, parts(many, many), [&](i64 lo, i64 hi) {
+    ranges(many, parts(many, many, kShare), [&](i64 lo, i64 hi) {
       const i64 end = std::clamp(given, lo, hi);
       if (step == 1) copy_numbers(from + lo, end - lo, to + lo);
       else
@@ -603,7 +615,7 @@ bool convolve(const py::array& a, const py::array& b, int axis, i64 n, i64 first
   const i64 width = (n + 9) / 8 * 8, bins = n / 2 + 1;
   std::atomic<bool> right{true};
   const py::gil_scoped_release free;
-  const i64 count = lines >= api().threads() || !plan->is_long() ? parts(groups, 24 * lines * n) : 1;
+  const i64 count = lines >= api().threads() || !plan->is_long() ? parts(groups, 24 * lines * n, kShare) : 1;
   ranges(groups, count, [&](i64 lo, i64 hi) {
     const Held held((2 * ways + 1) * width);
     const Bench bench(plan->is_long() ? 0 : n + 2);
@@ -634,7 +646,7 @@ bool convolve(const py::array& a, const py::array& b, int axis, i64 n, i64 first
       for (i64 k = 0; k < ways && g * ways + k < lines; ++k) {
         double* place = to + made.place(from[k]);
         const double* p = x + k * width + first;
-        ranges(made.n, parts(made.n, made.n), [&](i64 i, i64 end) {
+        ranges(made.n, parts(made.n, made.n, kShare), [&](i64 i, i64 end) {
           if (made.step == 1) copy_numbers(p + i, end - i, place + i);
           else
             for (; i < end; ++i) place[i * made.step] = p[i];
@@ -663,7 +675,7 @@ bool analytic(const py::array& x, int axis, double factor, py::array& out) {
   const i64 ways = is_long ? 1 : loops().fourier.ways, lines = out.size() / n, groups = (lines + ways - 1) / ways, width = 2 * n + 8;
   std::atomic<bool> right{true};
   const py::gil_scoped_release free;
-  const i64 count = lines >= api().threads() || !is_long ? parts(groups, 24 * lines * n) : 1;
+  const i64 count = lines >= api().threads() || !is_long ? parts(groups, 24 * lines * n, kShare) : 1;
   ranges(groups, count, [&](i64 lo, i64 hi) {
     const Held held(2 * n + ways * width);
     const Bench bench(2 * n + 2), several(is_long ? (2 * n + 2) : 0);
@@ -882,10 +894,10 @@ bool segments(const py::array& x, const py::array_t<double, py::array::c_style>&
     const bool apart = 2 * lines < api().threads();
     const auto whole = [&](i64 line, double* held) {
       const i64 groups = (count + 7) / 8, work = count * 12 * n;
-      ranges(groups, apart ? parts(groups, work) : 1, [&](i64 lo, i64 hi) {
+      ranges(groups, apart ? parts(groups, work, kShare) : 1, [&](i64 lo, i64 hi) {
         if (!some_segments(s, line_at(line), along, lo * 8, std::min(hi * 8, count), held)) right = false;
       });
-      ranges(bins, apart ? parts(bins, 2 * bins * count) : 1, [&](i64 lo, i64 hi) {
+      ranges(bins, apart ? parts(bins, 2 * bins * count, kShare) : 1, [&](i64 lo, i64 hi) {
         for (i64 f = lo; f < hi; ++f) {
           double* row = held + f * count;
           if (f > 0 && (n % 2 || f < bins - 1))
@@ -897,14 +909,14 @@ bool segments(const py::array& x, const py::array_t<double, py::array::c_style>&
         }
       });
     };
-    ranges(lines, apart ? 1 : parts(lines, lines * count * 12 * n), [&](i64 lo, i64 hi) {
+    ranges(lines, apart ? 1 : parts(lines, lines * count * 12 * n, kShare), [&](i64 lo, i64 hi) {
       const auto held = room<double>(bins * count);
       for (i64 line = lo; line < hi; ++line) whole(line, held.get());
     });
     return right;
   }
   const i64 all = lines * count, groups = (all + 7) / 8;
-  ranges(groups, parts(groups, all * 12 * n), [&](i64 lo, i64 hi) {
+  ranges(groups, parts(groups, all * 12 * n, kShare), [&](i64 lo, i64 hi) {
     for (i64 at = lo * 8, end = std::min(hi * 8, all); at < end;) {
       const i64 line = at / count, first = at % count, last = std::min(count, first + end - at);
       if (!some_segments(s, line_at(line), along, first, last, to + line * count * bins * size)) right = false;
@@ -924,7 +936,9 @@ void add_fourier(py::module_& m) {
         py::arg("out").noconvert());
   m.def("fourier_analytic", &analytic, py::arg("x"), py::arg("axis"), py::arg("factor"), py::arg("out").noconvert());
   m.def("fourier_mirror", &mirror, py::arg("y").noconvert(), py::arg("half"));
-  m.def("has_fourier", [](i64 n, bool real, bool alone) { return Plan::fits(n, real, alone); });
+  m.def("has_fourier", [](i64 n, bool real, bool alone, i64 lines) { return Plan::fits(n, real, alone) && Plan::pays(n, real, alone, lines); }, py::arg("n"),
+        py::arg("real"), py::arg("alone"), py::arg("lines"));
+  m.def("has_segments", &Plan::cuts, py::arg("n"), py::arg("alone"), py::arg("count"));
 }
 
 }  // namespace turbosci

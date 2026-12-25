@@ -23,7 +23,7 @@ from .spectra import LANES
 # The most terms of a recursion in our own loop.
 MOST_TERMS = 16
 MIN_FFT = 1 << 18
-MIN_OWN_FFT = 1 << 13
+MIN_OWN_FFT = 1 << 14
 # Numbers worth the comparison before the first use of the transforms.
 WORTH = 1 << 16
 MIN_LINE = 1 << 10
@@ -309,7 +309,7 @@ class _Fft(Module):
             shape[last] = length
         if real and name == "c2c" and rest and d > 2:
             return None  # to be mirrored about more axes
-        if not all(_core.has_fourier(shape[axis], real and axis == last, d == 1) for axis in axes):
+        if not all(_core.has_fourier(shape[axis], real and axis == last, d == 1, math.prod(shape) // shape[axis]) for axis in axes):
             return None
         if not trusted("fourier", self._own_agree, input.size, WORTH):
             return None
@@ -367,6 +367,8 @@ class _Fft(Module):
         return axes if axes in ([0], [1]) or sorted(axes) == [0, 1] and norm == 0 else []
 
     def c2c(self, input, axes, forward, norm, out, workers):
+        if input.size < MIN_OWN_FFT:
+            return self._original.c2c(input, axes, forward, norm, out, workers)
         made = self._axis_by_axis("c2c", input, axes, forward, norm, out)
         if made is not None:
             return made
@@ -384,6 +386,8 @@ class _Fft(Module):
         return self._original.c2c(input, axes, forward, norm, out, workers)
 
     def r2c(self, input, axes, forward, norm, out, workers):
+        if input.size < MIN_OWN_FFT:
+            return self._original.r2c(input, axes, forward, norm, out, workers)
         made = self._axis_by_axis("r2c", input, axes, forward, norm, out)
         if made is not None:
             return made
@@ -400,6 +404,8 @@ class _Fft(Module):
         return self._original.r2c(input, axes, forward, norm, out, workers)
 
     def c2r(self, input, axes, length, forward, norm, out, workers):
+        if input.size < MIN_OWN_FFT:
+            return self._original.c2r(input, axes, length, forward, norm, out, workers)
         made = self._axis_by_axis("c2r", input, axes, forward, norm, out, length)
         if made is not None:
             return made
@@ -460,7 +466,7 @@ def _workers() -> int:
 
 
 def _large(x, least=MIN_FFT) -> bool:
-    return type(x) is np.ndarray and x.dtype.char in "fdFD" and x.dtype.isnative and x.ndim > 0 and x.size >= least
+    return type(x) is np.ndarray and x.size >= least and x.dtype.char in "fdFD" and x.dtype.isnative and x.ndim > 0
 
 
 def _fix_shape(original):
@@ -519,7 +525,7 @@ def _hilbert(original):
         """From end to end by our own loops, or None."""
         axis, shape = axis % x.ndim, list(x.shape)
         shape[axis] = N = shape[axis] if N is None else N
-        if not all(_core.has_fourier(N, real, x.ndim == 1) for real in (True, False)) or not trusted("analytic", straight_agrees, x.size, WORTH):
+        if not all(_core.has_fourier(N, real, x.ndim == 1, math.prod(shape) // N) for real in (True, False)) or not trusted("analytic", straight_agrees, x.size, WORTH):
             return None
         made = np.empty(shape, complex)
         return made if _core.fourier_analytic(x, axis, float(1 / np.longdouble(N)), made) else None

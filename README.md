@@ -15,15 +15,15 @@ Status: draft. Tested on Linux x64 with Python 3.13 and scipy 1.18. Needs turbon
 - **Image filters**: gaussian, uniform, minimum, maximum, median, percentile, sobel and laplace filters, `correlate` and `convolve` of `scipy.ndimage`.
 - **Image interpolation**: `zoom`, `rotate`, `shift`, `affine_transform`, `map_coordinates` and `spline_filter`.
 - **Morphology**: grey morphology, binary morphology with one or more iterations, `binary_fill_holes` and `distance_transform_edt`.
-- **Regions**: `label`, `sum_labels`, `mean` and `center_of_mass`.
+- **Regions**: `label`, `find_objects`, `sum_labels`, `mean` and `center_of_mass`.
 - **Distances**: `cdist` and `pdist` with the metrics in `turbosci.METRICS`.
 - **Clusters**: `linkage` with the methods single, complete, average, weighted and ward.
-- **Neighbours**: `KDTree.query` and `query_ball_point`, in the plane and in space from a grid of cells, elsewhere on all cores when `workers` is not given.
+- **Neighbours**: `query` and `query_ball_point` of `KDTree` and `cKDTree`, in the plane and in space from a grid of cells, elsewhere on all cores when `workers` is not given.
 - **Signals**: `lfilter`, `filtfilt`, `sosfilt`, `sosfiltfilt`, `upfirdn`, `resample_poly` and `decimate` over channels; `find_peaks`, `medfilt`, `medfilt2d` and `savgol_filter`.
 - **Fourier transforms**: `fft`, `ifft`, `rfft`, `irfft`, `hfft`, `ihfft` and their versions over several axes, of single long signals, a few channels or many, `hilbert` and `fftconvolve`.
 - **Spectra**: `welch`, `csd`, `coherence`, `spectrogram`, `stft` and `ShortTimeFFT` of real signals.
 - **Moments**: `skew`, `kurtosis` and `moment` along an axis.
-- **Statistics**: `rankdata`, `mannwhitneyu`, `wilcoxon` and `kruskal` over rows; `gaussian_kde`, its logarithm in one and two dimensions; the resampling of `bootstrap`.
+- **Statistics**: `rankdata`, `mannwhitneyu`, `wilcoxon` and `kruskal` over rows; `gaussian_kde`, its logarithm in one and two dimensions; the resampling of `bootstrap`; the p-values of `ks_2samp` and `kstest` for large samples.
 - **Differential equations**: `solve_ivp` with `RK45`, `RK23` and `DOP853`, apart from the function itself.
 - **Fits**: `curve_fit` and `leastsq` without bounds or derivatives, apart from the function itself.
 - **Interpolators**: linear `interp1d`, `NearestNDInterpolator`, and linear `RegularGridInterpolator` from three dimensions on.
@@ -115,7 +115,7 @@ The parts:
 - **Fourier transforms**: in double precision, lengths with no factor above 11 (5 for some real ones) have loops here that work on two or four lines at once; a line of more than 10,000 numbers is worked on as a table, whose rows and columns are shared among the threads. Everything else goes to scipy, with the lines shared in multiples of 16, which keeps the groups that share a vector register. `fftconvolve`, `hilbert` and `irfft` take a few hundred rows at a time through all of their steps, so that spectra stay in the cache.
 - **Clusters**: the distances are a full matrix, so that those of one cluster are in a row; the rows of others learn of a new cluster when they are read next. This takes twice the memory of the distances.
 - **Differential equations**: numpy still does the sums over the stages; the steps around them and around the function run without the interpreter.
-- **Fits**: the columns of the Jacobian lie side by side, so that sums over all equations are taken for several columns at once.
+- **Fits**: sums over all equations are taken for several columns of the Jacobian at once.
 - **Rank tests**: sums of ranks are whole or half numbers, exact in any order.
 - **Filters along one axis** are split along another, so running sums start where scipy starts them.
 - **Filters with a footprint** take the rows around a part that it reaches; `wrap` borders run in one piece.

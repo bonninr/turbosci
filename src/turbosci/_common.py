@@ -29,9 +29,10 @@ def patch(module, name, make):
 
 
 def put(module, name, replacement):
-    original = getattr(module, name)
+    """A replacement in a module; there it may also hide a builtin."""
+    known, original = hasattr(module, name), getattr(module, name, None)
     setattr(module, name, replacement)
-    undo.append(lambda: setattr(module, name, original))
+    undo.append(lambda: setattr(module, name, original) if known else delattr(module, name))
 
 
 class Module:
@@ -40,6 +41,8 @@ class Module:
 
     def __init__(self, original):
         self._original = original
+        # Found at once, without a call of __getattr__.
+        self.__dict__.update((name, value) for name, value in vars(original).items() if not name.startswith("__") and not hasattr(type(self), name))
 
     def __getattr__(self, name):
         return getattr(self._original, name)
@@ -47,7 +50,7 @@ class Module:
 
 def other_axis(x, axis, least=MIN_ITEMS):
     """The longest axis of a plain array but `axis`; None if not worth it."""
-    if not plain(x) or x.ndim < 2 or x.size < least or type(axis) is not int or not -x.ndim <= axis < x.ndim:
+    if type(x) is not np.ndarray or x.ndim < 2 or x.size < least or not plain(x) or type(axis) is not int or not -x.ndim <= axis < x.ndim:
         return None
     return max((i for i in range(x.ndim) if i != axis % x.ndim), key=lambda i: x.shape[i])
 

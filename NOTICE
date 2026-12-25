@@ -7,6 +7,9 @@ the formulas, the coefficients and the order of the sums of these works:
   and j0, from the Cephes Math Library.
   Copyright 1984, 1987, 1988, 1989, 1992, 2000 by Stephen L. Moshier
   Copyright (c) 2024, SciPy
+- scipy.special (csrc/smirnov.cpp): the terms of the distribution of Smirnov
+  and the numbers of twice the precision they are made of, after the QD library.
+  Copyright (c) 2003-2009, The Regents of the University of California
 - scipy.spatial, scipy.interpolate, scipy.signal and scipy.stats (the other
   files): the order of the sums.
 - ducc (csrc/fourier*), which scipy.fft is made of: the factors of a length,

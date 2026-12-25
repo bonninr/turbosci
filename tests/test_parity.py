@@ -2,6 +2,7 @@
 import gc
 import itertools
 import os
+import pickle
 import platform
 import subprocess
 import sys
@@ -18,12 +19,14 @@ import scipy.interpolate as interpolate
 import scipy.ndimage as ndi
 import scipy.optimize as optimize
 import scipy.signal as signal
+import scipy.spatial as spatial
 import scipy.special as special
 import scipy.stats as stats
 from scipy.spatial import KDTree, distance
 
 import turbosci
 import turbosci.signal
+from turbosci import _core
 
 rng = np.random.default_rng(0)
 X = rng.normal(size=(403, 601))
@@ -38,6 +41,7 @@ SOS = signal.butter(4, 0.1, output="sos")
 LEAST = {
     "image.MIN_READS": 1 << 16,
     "image.MIN_POINTS": 1 << 14,
+    "image.MIN_LINES": 1 << 10,
     "distance.MIN_WORK": 1 << 18,
     "distance.MIN_QUERIES": 1 << 10,
     "spectra.MIN_SIZE": 1 << 10,
@@ -52,6 +56,7 @@ LEAST = {
     "stats.MIN_PAIRS": 1 << 16,
     "stats.MIN_MOMENTS": 1,
     "stats.MIN_DRAWS": 1,
+    "stats.MIN_TERMS": 1,
     "_common.PATIENT": False,
 }
 
@@ -450,6 +455,8 @@ def test_tree(name, data):
     elif data == "single":
         x = np.asfortranarray(x.astype("f4"))
     check(lambda: TREES[name](tree, x))
+    plain = spatial.cKDTree(tree.data)
+    check(lambda: TREES[name](plain, x))
 
 
 CLOUDS = {
@@ -489,6 +496,11 @@ def test_grid_of_cells(cloud, d):
         check(lambda: tree.query_ball_point(x.reshape(12, 100, d), reach).tolist())
         check(lambda: tree.query_ball_point(x, reach, return_sorted=True).tolist())
         check(lambda: tree.query_ball_point(x, reach, 3).tolist())
+        plain = spatial.cKDTree(points)
+        for k in (1, 8, [2, 3]):
+            check(lambda: plain.query(x, k))
+        check(lambda: plain.query_ball_point(x, reach).tolist())
+        check(lambda: plain.query_ball_point(x, reach, return_length=True))
         if cloud == "even":
             around = KDTree(points, boxsize=1.0)
             check(lambda: around.query(x % 1.0, 2))
@@ -505,8 +517,8 @@ def test_grid_of_cells_is_used(monkeypatch):
     for name in ("near_nearest", "near_within"):
         original = getattr(turbosci._core, name)
         monkeypatch.setattr(turbosci._core, name, lambda *args, original=original: done.append(original(*args)) or done[-1])
-    for d in (2, 3):
-        tree, x = KDTree(r.random((9000, d))), r.random((9000, d))
+    for d, make in itertools.product((2, 3), (KDTree, spatial.cKDTree)):
+        tree, x = make(r.random((9000, d))), r.random((9000, d))
         done.clear()
         tree.query(x, 4)
         tree.query_ball_point(x, 0.05)
@@ -1052,6 +1064,15 @@ def test_solvers_are_let_go():
     assert left() is None
 
 
+@pytest.mark.parametrize("shape", [(5000,), (1, 1100), (300, 401), (31, 40, 53), (0, 5), (3, 2, 5, 60)])
+def test_boxes(shape):
+    r = np.random.default_rng(79)
+    spots = ndi.label(_blobs(r, shape, 0.3))[0] if 0 not in shape else np.zeros(shape, np.int32)
+    for labels in (spots, r.integers(-2, 30, shape), r.integers(0, 2000, shape), np.zeros(shape, int), spots.T, spots.astype("u1"), spots * 1.0, np.full(shape, -1)):
+        for most in (0, 7, 5000, -1, np.int32(9)):
+            check(lambda: ndi.find_objects(labels, most))
+
+
 @pytest.mark.parametrize("n", [0, 1, 2, 3, 5, 65, 66, 67, 130, 1000, 100_003])
 def test_peaks(n):
     r = np.random.default_rng(78)
@@ -1155,6 +1176,27 @@ def test_least_squares_errors():
     check(lambda: optimize.leastsq(lambda x: t * x[0] - 3, 1.0, Dfun=lambda x: t[:, None]))
 
 
+def test_smirnov():
+    r = np.random.default_rng(80)
+    for n in (1, 5, 199, 200, 201, 1000, 1024, 4999, 25_000, 100_003, 999_999, 1_000_000, 1_000_001):
+        few = n > 20_000
+        near = np.sqrt(np.concatenate([r.uniform(0.1, 60, 0 if few else 12), [18] if few else [2.2, 18]]) / n)
+        for x in (*near[near < 1], 0.0, 1.0, 1 / n, 0.5, 1 - 1 / n, np.nan, *(() if few else (3 / n, 4 / n))):
+            x = float(x)
+            expected = special.smirnov(n, x)
+            if n >= 200 and 4.1 / n < x < np.sqrt(38 / n) and n <= 1e6:
+                assert _core.smirnov(n, x) == expected
+            if n < 1e5:
+                check(lambda: stats._ksstats.kolmogn(n, x, cdf=False))
+                check(lambda: stats._ksstats.kolmogn(n, x))
+    for m, n in ((300, 500), (40_000, 30_000)):
+        a, b = r.normal(size=m), r.normal(0.03, 1, n)
+        check(lambda: tuple(stats.ks_2samp(a, b, method="asymp")))
+        check(lambda: tuple(stats.ks_2samp(a, b, "less", method="asymp")))
+        check(lambda: tuple(stats.kstest(a, "norm")))
+    check(lambda: stats._ksstats.kolmogn([5, 300, 3000], [[0.1], [0.05]], cdf=False))
+
+
 def _kde(d, n=700, **kwargs):
     r = np.random.default_rng(5)
     return stats.gaussian_kde(r.normal(size=(d, n)), **kwargs)
@@ -1242,8 +1284,9 @@ def test_straight_lines(knots):
     wide = np.concatenate([x, [high + 1.0, low - 1.0, np.nan, -np.nan, np.inf, -np.inf, -0.0]])
     for y in (r.normal(size=at.size), r.integers(0, 3, at.size), r.choice([0.0, 1.0, np.inf, -np.inf], at.size), np.where(r.random(at.size) < 0.3, np.nan, 1.0)):
         for fill in (np.nan, 4, (1, 2.5), (np.array(3.0), np.array([4])), "extrapolate"):
-            check(lambda: interpolate.interp1d(at, y, bounds_error=False, fill_value=fill)(wide))
-        for given in (x, x[::-1], x.astype("f4"), wide, wide.reshape(-1, 1)):
+            for given in (wide, np.sort(wide), np.sort(wide)[: wide.size - 3], np.repeat(np.sort(x[::9]), 9)):
+                check(lambda: interpolate.interp1d(at, y, bounds_error=False, fill_value=fill)(given))
+        for given in (x, np.sort(x), np.sort(x)[::-1], x[::-1], x.astype("f4"), wide, np.sort(wide), wide.reshape(-1, 1)):
             check(lambda: interpolate.interp1d(at, y)(given))
     check(lambda: interpolate.interp1d(at[::-1], np.arange(at.size))(x))
     check(lambda: interpolate.interp1d(at, np.arange(at.size) * 1j)(x))
@@ -1740,6 +1783,21 @@ def test_own_one_sided(dtype):
             assert np.array_equal(found, expected, equal_nan=True) and np.array_equal(np.signbit(found.real[found == found]), np.signbit(expected.real[found == found]))
 
 
+def test_sums_of_a_window():
+    from turbosci import segments
+
+    r = np.random.default_rng(28)
+    for x in (r.normal(size=1000), r.normal(size=999)[::-3], np.array([1e300, 1.0, -1e300]), np.array([-0.0, -0.0]), np.array([1e308, 1e308]), np.array([np.inf, -np.inf]), np.empty(0), r.normal(size=5) * 1j, r.random(9).astype("f4"), np.arange(5), [1, 2.5], np.ones((2, 3))):
+        with np.errstate(all="ignore"):
+            found, expected = segments._sum(x), sum(x)
+        assert type(found) is type(expected) and np.asarray(found).tobytes() == np.asarray(expected).tobytes()
+    assert segments._sum([1, 2], 3) == 6 and segments._sum(np.ones(3), 0.5) == 3.5
+    for x in (np.ones(100, bool), np.ones(100), np.arange(100) != 70, np.arange(100) > 0, np.empty(0, bool), [], [1, 0]):
+        assert segments._all(x) is all(x)
+    with pytest.raises(ValueError):
+        segments._all(np.ones((100, 2), bool))
+
+
 def test_uninstall():
     places = [scipy.fft._duccfft.basic, scipy.signal, scipy.signal._signaltools, scipy.signal._upfirdn, scipy.stats, scipy.special]
     places += [getattr(ndi, name) for name in ("_filters", "_interpolation", "_morphology")]
@@ -1868,6 +1926,31 @@ def test_tree_has_workers():
     finally:
         turbosci.uninstall()
         KDTree.query, KDTree.query_ball_point = original
+
+
+def test_methods_of_plain_trees():
+    tree, seen = spatial.cKDTree, []
+
+    class Tree(tree):
+        def query(self, x, *args, **kwargs):
+            seen.append(len(x))
+            return super().query(x, *args, **kwargs)
+
+    before = tree.query, tree.query_ball_point
+    turbosci.install()
+    try:
+        assert tree.query is not before[0] and tree.query.__doc__ == before[0].__doc__ and tree.query.__name__ == "query"
+        points = np.random.default_rng(81).random((5000, 2))
+        for one in (Tree(points), pickle.loads(pickle.dumps(tree(points)))):
+            assert isinstance(one, tree)
+            found = one.query(points, 2)
+            assert [part.tobytes() for part in found] == [part.tobytes() for part in before[0](one, points, 2)]
+        assert seen == [5000]
+        with pytest.raises(TypeError):
+            tree(points).query(points, nobody=2)
+    finally:
+        turbosci.uninstall()
+    assert (tree.query, tree.query_ball_point) == before
 
 
 def test_special_is_replaced():

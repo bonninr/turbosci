@@ -7,6 +7,7 @@ over at the end in the way it takes them itself."""
 from __future__ import annotations
 
 import itertools
+import math
 import threading
 import weakref
 
@@ -217,7 +218,7 @@ def fftconvolve(original):
         if any(m != n for k, (m, n) in enumerate(zip(shape, full)) if k != axis) or not 0 < shape[axis] <= full[axis]:
             return None
         n = scipy.fft.next_fast_len(full[axis], True)
-        if not _core.has_fourier(n, True, a.ndim == 1) or not trusted("lines", _lines_agree, a.size, WORTH):
+        if not _core.has_fourier(n, True, a.ndim == 1, math.prod(shape) // shape[axis]) or not trusted("lines", _lines_agree, a.size, WORTH):
             return None
         return _own_line(a, b, axis, n, (full[axis] - shape[axis]) // 2, np.empty(shape))
 
@@ -253,7 +254,7 @@ def freq_domain_conv(original):
             # Pieces of a long line against a short one.
             axis, n = int(axes[0]) % in1.ndim, int(shape[0])
             whole = [n if k == axis else max(sizes) for k, sizes in enumerate(zip(in1.shape, in2.shape))]
-            if _core.has_fourier(n, True, in1.ndim == 1) and trusted("lines", _lines_agree, in1.size, WORTH):
+            if _core.has_fourier(n, True, in1.ndim == 1, math.prod(whole) // n) and trusted("lines", _lines_agree, in1.size, WORTH):
                 made = _own_line(in1, in2, axis, n, 0, np.empty(whole))
                 if made is not None:
                     return made

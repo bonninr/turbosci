@@ -670,6 +670,85 @@ py::object label_sums(const py::array& x, const py::array& labels, bool all, boo
   return py::none();
 }
 
+// ---- Boxes -----------------------------------------------------------------
+
+struct Span {
+  i64 first = std::numeric_limits<i64>::max(), last = -1;
+  void take(i64 from, i64 to) { first = std::min(first, from), last = std::max(last, to); }
+};
+
+// The spans of the labels from 1 to `most` along each axis, in the rows lo ... hi.
+template <class L>
+void spans_of(const L* labels, const std::vector<i64>& shape, i64 most, i64 lo, i64 hi, Span* spans) {
+  const std::size_t d = shape.size();
+  const i64 n = shape.back();
+  std::vector<i64> place(d);
+  for (i64 r = lo; r < hi; ++r) {
+    const L* row = labels + r * n;
+    place_of(shape, r * n, place);
+    for (i64 j = 0; j < n;) {
+      if (j + 8 <= n) {
+        L any = 0;
+        for (i64 k = 0; k < 8; ++k) any |= row[j + k];
+        if (!any) {
+          j += 8;
+          continue;
+        }
+      }
+      const L v = row[j];
+      const i64 from = j;
+      while (++j < n && row[j] == v) {}
+      if (v < 1 || v > most) continue;
+      Span* own = spans + (static_cast<i64>(v) - 1) * static_cast<i64>(d);
+      for (std::size_t k = 0; k + 1 < d; ++k) own[k].take(place[k], place[k]);
+      own[d - 1].take(from, j - 1);
+    }
+  }
+}
+
+// The slices around each label from 1 to `most`, None for one that is not there.
+// None for all if left undone.
+py::object boxes(const py::array& labels, i64 most) {
+  const i64 d = labels.ndim(), size = labels.size();
+  if (d < 1 || d > 7 || most < 1 || most > size) return py::none();
+  const std::vector<i64> shape(labels.shape(), labels.shape() + d);
+  std::vector<Span> spans(static_cast<std::size_t>(most * d));
+  const auto work = [&](const auto* l) {
+    const py::gil_scoped_release free;
+    const i64 rows = size / shape.back(), count = std::clamp<i64>(size / (8 * most * d), 1, parts(rows, size, i64{1} << 16));
+    std::vector<std::vector<Span>> others(static_cast<std::size_t>(count - 1));
+    parallel(count, [&](i64 t) {
+      Span* own = spans.data();
+      if (t) {
+        auto& mine = others[static_cast<std::size_t>(t - 1)];
+        mine.resize(spans.size());
+        own = mine.data();
+      }
+      spans_of(l, shape, most, rows * t / count, rows * (t + 1) / count, own);
+    });
+    for (const auto& mine : others)
+      for (std::size_t k = 0; k < spans.size(); ++k) spans[k].take(mine[k].first, mine[k].last);
+  };
+  if (is_whole<std::int32_t>(labels)) work(static_cast<const std::int32_t*>(labels.data()));
+  else if (is_whole<i64>(labels)) work(static_cast<const i64*>(labels.data()));
+  else return py::none();
+  py::list made(static_cast<std::size_t>(most));
+  for (i64 v = 0; v < most; ++v) {
+    const Span* own = spans.data() + v * d;
+    if (own->last < 0) {
+      made[static_cast<std::size_t>(v)] = py::none();
+      continue;
+    }
+    py::tuple box(static_cast<std::size_t>(d));
+    for (i64 k = 0; k < d; ++k) {
+      const py::int_ from(own[k].first), to(own[k].last + 1);
+      box[static_cast<std::size_t>(k)] = py::reinterpret_steal<py::object>(PySlice_New(from.ptr(), to.ptr(), nullptr));
+    }
+    made[static_cast<std::size_t>(v)] = box;
+  }
+  return made;
+}
+
 }  // namespace
 
 void add_regions(py::module_& m) {
@@ -679,6 +758,7 @@ void add_regions(py::module_& m) {
   m.def("nearest_unset", &nearest_unset);
   m.def("distance_to", &distance_to);
   m.def("label_sums", &label_sums);
+  m.def("boxes", &boxes);
 }
 
 }  // namespace turbosci

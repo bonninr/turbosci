@@ -618,33 +618,6 @@ void add_part(const double* part, double value, double norm, i64 n, double* sum)
   for (; j < n; ++j) sum[j] += value * (part[j] * norm);
 }
 
-void against(const double* v, const double* rows, i64 n, double* sum) {
-  Real s = Real::load(sum);
-  for (i64 i = 0; i < n; ++i) s = s + Real::all(v[i]) * Real::load(rows + 8 * i);
-  s.store(sum);
-}
-
-void without(const double* v, const double* by, double* rows, i64 n, i64 next, double* line, double* squares) {
-  const Real all = Real::load(by);
-  double s = *squares;
-  for (i64 i = 0; i < n; ++i) {
-    (Real::load(rows + 8 * i) - all * Real::all(v[i])).store(rows + 8 * i);
-    const double x = rows[8 * i + next];
-    line[i] = x;
-    s += x * x;
-  }
-  *squares = s;
-}
-
-void squares(const double* rows, i64 n, double* sum) {
-  Real s = Real::all(0.0);
-  for (i64 i = 0; i < n; ++i) {
-    const Real x = Real::load(rows + 8 * i);
-    s = s + x * x;
-  }
-  s.store(sum);
-}
-
 // ---- Interpolation ---------------------------------------------------------
 
 #if defined(__GNUC__)
@@ -829,6 +802,6 @@ constexpr ImageLoops<T> table() {
 }  // namespace
 
 extern const Loops TURBOSCI_LOOPS;
-const Loops TURBOSCI_LOOPS = {table<double>(), table<float>(), bytes, spline, sections, recursive, section_line, recursive_line, resampled, resampled_line, exponents, add_part, against, without, squares, stream, kFourier, TURBOSCI_NAME};
+const Loops TURBOSCI_LOOPS = {table<double>(), table<float>(), bytes, spline, sections, recursive, section_line, recursive_line, resampled, resampled_line, exponents, add_part, stream, kFourier, TURBOSCI_NAME};
 
 }  // namespace turbosci

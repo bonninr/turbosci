@@ -16,5 +16,6 @@ void add_resample(py::module_& m);
 void add_tree(py::module_& m);
 void add_ode(py::module_& m);
 void add_fit(py::module_& m);
+void add_smirnov(py::module_& m);
 
 }  // namespace turbosci

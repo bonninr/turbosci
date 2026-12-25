@@ -13,6 +13,7 @@
 #endif
 
 #include "image_loops.h"
+#include "pool.h"
 
 namespace turbosci {
 
@@ -65,6 +66,9 @@ class Held {
       void* made = nullptr;
       if (posix_memalign(&made, kPage, (bytes + kPage - 1) / kPage * kPage)) throw std::bad_alloc();
       madvise(made, (bytes + kPage - 1) / kPage * kPage, MADV_HUGEPAGE);
+      // Each page is touched by one thread: where several meet at a new page,
+      // the system clears one for each of them and keeps one.
+      parallel(static_cast<i64>((bytes + kPage - 1) / kPage), [&](i64 page) { static_cast<volatile char*>(made)[page * static_cast<i64>(kPage)] = 0; });
       return static_cast<double*>(made);
     }
 #endif

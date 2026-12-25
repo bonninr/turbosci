@@ -46,7 +46,7 @@ struct Pack {
     TURBO_COPY(&x.b, reinterpret_cast<const char*>(p) + 32, 32);
     return x;
   }
-  static TURBO_INLINE Pack all(T v) { return {R{} + v, R{} + v}; }
+  static TURBO_INLINE Pack all(T v) { return {v - R{}, v - R{}}; }  // 0 + v would lose the sign of -0.0
   TURBO_INLINE void store(T* p) const {
     TURBO_COPY(p, &a, 32);
     TURBO_COPY(reinterpret_cast<char*>(p) + 32, &b, 32);

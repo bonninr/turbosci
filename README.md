@@ -96,18 +96,20 @@ Whole programs, over made-up data of a realistic size, on the same processor, wi
 
 | Program | scipy ms | turbosci ms | Faster | First run |
 |---|---|---|---|---|
-| weather map: interpolation, smoothing | 113.8 | 3.1 | 36.35x | 10.94x |
-| nearest shops | 363.1 | 14.1 | 25.70x | 17.28x |
-| cells under a microscope: threshold, labels, sizes | 890.0 | 43.6 | 20.40x | 13.90x |
-| photo: noise, sharpness, edges, rotation | 360.6 | 20.6 | 17.47x | 11.14x |
-| vibration records: envelope spectra | 428.6 | 47.2 | 9.08x | 7.19x |
-| A/B test: ranks, bootstrap | 845.4 | 103.1 | 8.20x | 5.26x |
-| audio: filters, resampling, spectrogram, echo | 221.3 | 31.8 | 6.95x | 5.07x |
-| ECG: filters, beats, spectrum | 55.5 | 12.1 | 4.59x | 3.26x |
-| curve_fit | 53.7 | 14.2 | 3.78x | 3.98x |
-| Lorenz system, solve_ivp | 166.9 | 55.3 | 3.02x | 3.01x |
-| hierarchical clusters | 92.5 | 30.9 | 2.99x | 2.47x |
-| geometric mean | | | **8.88x** | **6.22x** |
+| weather map: interpolation, smoothing | 110.9 | 2.8 | 39.37x | 11.15x |
+| nearest shops | 360.6 | 14.0 | 25.79x | 17.20x |
+| cells under a microscope: threshold, labels, sizes | 883.6 | 38.5 | 22.97x | 11.90x |
+| photo: noise, sharpness, edges, rotation | 357.2 | 18.8 | 18.96x | 11.32x |
+| vibration records: envelope spectra | 431.1 | 41.3 | 10.43x | 7.35x |
+| A/B test: ranks, bootstrap | 843.2 | 104.6 | 8.06x | 5.21x |
+| audio: filters, resampling, spectrogram, echo | 198.5 | 32.6 | 6.08x | 5.23x |
+| curve_fit | 53.8 | 14.6 | 3.69x | 3.73x |
+| Lorenz system, solve_ivp | 163.6 | 56.1 | 2.92x | 2.92x |
+| hierarchical clusters | 67.5 | 27.0 | 2.50x | 2.51x |
+| ECG: filters, beats, spectrum | 53.5 | 23.6 | 2.26x | 3.31x |
+| geometric mean | | | **8.35x** | **6.14x** |
+
+The machine of this table runs slower for some 50 ms after work on all cores, plain Python as well. The ECG program takes 10 ms to 34 ms there: between 1.6x and 5.3x from process to process.
 
 On an Intel Core i3-3220 (2012: 2 cores, 4 threads, SSE4.2 without AVX2) the 58 single cases reach **3.83x**. Highest: `mannwhitneyu` of rows 17.0x, `medfilt` 16.9x. Lowest: `savgol_filter` 1.29x, `pdist` cosine 1.49x, `cdist` cosine and correlation 1.85x.
 

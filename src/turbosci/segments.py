@@ -124,18 +124,20 @@ def _spectrogram(original):
 def _told(original, *args, **kwargs):
     """original(...) from a wrapper. A warning that is to point some calls up
     points two too few: this function and the wrapper come in between."""
-    with warnings.catch_warnings(record=True) as seen:
-        warnings.simplefilter("always")
-        made = original(*args, **kwargs)
-    for one in seen:
-        frame, level = sys._getframe(1), 2
-        while frame is not None and (frame.f_code.co_filename, frame.f_lineno) != (one.filename, one.lineno):
-            frame, level = frame.f_back, level + 1
-        if frame is None and one.filename != __file__:
-            warnings.warn_explicit(one.message, one.category, one.filename, one.lineno)
-        else:
-            warnings.warn(one.message, one.category, stacklevel=3 if frame is None else level + 2)
-    return made
+    seen = []
+    try:
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            return original(*args, **kwargs)
+    finally:  # also before an error
+        for one in seen:
+            frame, level = sys._getframe(1), 2
+            while frame is not None and (frame.f_code.co_filename, frame.f_lineno) != (one.filename, one.lineno):
+                frame, level = frame.f_back, level + 1
+            if frame is None and one.filename != __file__:
+                warnings.warn_explicit(one.message, one.category, one.filename, one.lineno)
+            else:
+                warnings.warn(one.message, one.category, stacklevel=3 if frame is None else level + 2)
 
 
 def _silent(x, y, window, nperseg, axis) -> bool:

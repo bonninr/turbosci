@@ -72,7 +72,10 @@ def _clean(monkeypatch):
     turbosci.uninstall()
     turbosci.set_threads(0)
     if platform.machine() in ("x86_64", "AMD64"):  # else scipy does the work, and the tests show nothing
-        assert not [name for name, same in turbosci._common._trusted.items() if not same]
+        known = turbosci._common._trusted
+        # "... True" and "... False" are two ways of rounding: one of them has to agree.
+        other = {name: name.replace(" True", " False") if " True" in name else name.replace(" False", " True") for name in known}
+        assert not [name for name, same in known.items() if not same and not known.get(other[name])]
 
 
 def outcome(f):
@@ -893,6 +896,29 @@ def test_warnings_point_to_the_caller():
                 f()
             seen.append([(str(w.message), w.filename, w.lineno) for w in told])
         assert seen[0] == seen[1] and seen[0]
+
+
+def test_warnings_before_an_error():
+    seen = []
+    for change in (turbosci.uninstall, turbosci.install):
+        change()
+        with warnings.catch_warnings(record=True) as told:
+            warnings.simplefilter("always")
+            with pytest.raises(Exception) as error:
+                signal.csd([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], nperseg=64, detrend="none such")
+        seen.append((type(error.value), str(error.value), [(str(w.message), w.filename, w.lineno) for w in told]))
+    assert seen[0] == seen[1] and seen[0][2]
+
+
+@pytest.mark.parametrize("weights", ([-0.0], [1, 1, -0.0], [-0.0, 1, 1], [1, -0.0, 1], [2, -0.0], [0.0, -1, 0.0], [-1, 0, 1], [0.0]))
+def test_weights_of_zero(weights):
+    """The sign of a zero is the one that scipy's sum gives."""
+    x = np.random.default_rng(68).choice([0.0, -0.0, 1.0, -1.0], (130, 140), p=[0.45, 0.45, 0.05, 0.05])
+    for kind in "df":
+        for f in (ndi.correlate1d, ndi.convolve1d):
+            for axis in (0, 1):
+                check(lambda: f(x.astype(kind), np.array(weights, float), axis=axis, mode="nearest"))
+        check(lambda: ndi.correlate(x.astype(kind), np.array(weights, float)[None]))
 
 
 def test_powers_near_the_middle_of_two_numbers():

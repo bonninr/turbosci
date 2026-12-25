@@ -3,6 +3,7 @@ requires = ["scikit-build-core>=0.10", "pybind11>=2.13", "numpy>=2.0"]
 build-backend = "scikit_build_core.build"
 
 [project]
+license-files = ["NOTICE"]
 name = "turbosci"
 version = "0.1.0"
 description = "Runs scipy on all cores, with the same results"

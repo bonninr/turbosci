@@ -494,6 +494,11 @@ PYBIND11_MODULE(_core, m) {
   turbosci::add_filters(m);
   turbosci::add_fourier(m);
   turbosci::add_moments(m);
+  turbosci::add_regions(m);
+  turbosci::add_resample(m);
+  turbosci::add_tree(m);
+  turbosci::add_ode(m);
+  turbosci::add_fit(m);
   turbosci::add_lines(m);
   turbosci::add_steps(m);
   turbosci::add_near(m);

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "arrays.h"
+#include "clones.h"
 #include "image_loops.h"
 #include "pool.h"
 
@@ -242,7 +243,7 @@ bool rank_sums(const std::vector<py::array>& samples, int axis, bool apart, Arra
         const i64 length = x.shape(axis), step = x.strides(axis);
         const char* from = static_cast<const char*>(x.data()) + r * x.strides(1 - axis);
         if (!apart) {
-          if (step == sizeof(double)) std::memcpy(held.get() + m, from, static_cast<std::size_t>(length) * sizeof(double));
+          if (step == sizeof(double)) copy_bytes(held.get() + m, from, static_cast<std::size_t>(length) * sizeof(double));
           else
             for (i64 i = 0; i < length; ++i) held[m + i] = *reinterpret_cast<const double*>(from + i * step);
           m += length;
@@ -279,27 +280,47 @@ bool rank_sums(const std::vector<py::array>& samples, int axis, bool apart, Arra
 
 // ---- Density estimates -----------------------------------------------------
 
+// Exponents so low that exp gives 0 take its slow way. They become 0 here, and
+// `keep` says 0 for them and 1 for the others. Returns how many others.
+TURBO_CLONES i64 without_far(double* part, i64 n, double* keep) {
+  i64 near = 0;
+  for (i64 j = 0; j < n; ++j) {
+    const bool far = part[j] < -745.5;
+    keep[j] = far ? 0.0 : 1.0;
+    part[j] = far ? 0.0 : part[j];
+    near += !far;
+  }
+  return near;
+}
+TURBO_CLONES void kept(double* part, const double* keep, i64 n) {
+  for (i64 j = 0; j < n; ++j) part[j] *= keep[j];
+}
+
 // Sums over the points (n, d) of value * norm * exp(-|point - place|^2 / 2).
 void density(const Array& points, const Array& values, const Array& places, double norm, Array& out) {
   constexpr i64 kPlaces = 256;
   if (points.ndim() != 2 || places.ndim() != 2 || points.shape(1) != places.shape(1) || values.size() != points.shape(0) ||
       out.size() != places.shape(0))
     throw std::invalid_argument("turbosci: unexpected shape");
-  const i64 n = points.shape(0), d = points.shape(1), size = out.size(), blocks = (size + kPlaces - 1) / kPlaces;
+  const i64 n = points.shape(0), d = points.shape(1), size = out.size(), width = std::clamp((size / (2 * api().threads()) + 7) / 8 * 8, i64{32}, kPlaces), blocks = (size + width - 1) / width;
   const double *x = points.data(), *v = values.data(), *at = places.data();
   double* sums = out.mutable_data();
   py::gil_scoped_release nogil;
   ranges(blocks, parts(blocks, size * n), [&](i64 lo, i64 hi) {
     std::vector<double> turned(static_cast<std::size_t>(kPlaces * d));
-    alignas(64) double part[kPlaces], sum[kPlaces];
+    alignas(64) double part[kPlaces], keep[kPlaces], sum[kPlaces];
     for (i64 b = lo; b < hi; ++b) {
-      const i64 first = b * kPlaces, count = std::min(kPlaces, size - first);
+      const i64 first = b * width, count = std::min(width, size - first);
       for (i64 j = 0; j < count; ++j)
         for (i64 k = 0; k < d; ++k) turned[static_cast<std::size_t>(k * kPlaces + j)] = at[(first + j) * d + k];
       std::fill_n(sum, count, 0.0);
       for (i64 i = 0; i < n; ++i) {
         loops().exponents(x + i * d, turned.data(), d, kPlaces, count, part);
+        const i64 near = without_far(part, count, keep);
+        // Nothing times a finite number adds nothing.
+        if (near == 0 && std::isfinite(v[i]) && std::isfinite(norm)) continue;
         api().exp(part, count, part);
+        if (near < count) kept(part, keep, count);
         loops().add_part(part, v[i], norm, count, sum);
       }
       std::copy_n(sum, count, sums + first);

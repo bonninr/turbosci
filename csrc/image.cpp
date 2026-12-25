@@ -245,7 +245,7 @@ class Along {
       std::vector<const T*> taps(static_cast<std::size_t>(f_.size));
       for (i64 k = 0; k < f_.size; ++k) taps[static_cast<std::size_t>(k)] = line.get() + k;
       for (i64 o = lo; o < hi; ++o) {
-        std::memcpy(line.get() + f_.before, x_ + o * n_, static_cast<std::size_t>(n_) * sizeof(T));
+        copy_numbers(x_ + o * n_, n_, line.get() + f_.before);
         extend(line.get());
         T* to = made.at(out_ + o * n_);
         if (f_.kind == Kind::correlate) {
@@ -312,21 +312,39 @@ class Along {
       }
     });
   }
+  // Numbers first ... first + count - 1 of a line that goes on past its ends.
+  void numbers(const T* line, i64 first, i64 count, T* to) const {
+    const i64 end = first + count, inner = std::clamp<i64>(0, first, end), outer = std::clamp<i64>(n_, inner, end);
+    const auto past = [&](i64 lo, i64 hi) {
+      // The first fold goes back or on in steps of one.
+      const i64 far = lo < 0 ? -lo : hi - n_;
+      const i64 from = lo < hi ? reached(lo, n_, f_.mode) : 0, next = lo + 1 < hi ? reached(lo + 1, n_, f_.mode) : from;
+      if (from < 0) std::fill(to + (lo - first), to + (hi - first), value_);
+      else if (far < n_)
+        for (i64 i = lo; i < hi; ++i) to[i - first] = line[from + (i - lo) * (next - from)];
+      else
+        for (i64 i = lo; i < hi; ++i) to[i - first] = line[reached(i, n_, f_.mode)];
+    };
+    past(first, inner);
+    std::copy(line + inner, line + outer, to + (inner - first));
+    past(outer, end);
+  }
   // Of one line; `held` has room for it if the results overwrite it.
   void mean_of(const T* line, T* held, T* out) const {
     if (held) {
-      std::memcpy(held, line, static_cast<std::size_t>(n_) * sizeof(T));
+      copy_numbers(line, n_, held);
       line = held;
     }
-    const auto at = [&](i64 i) {
-      const i64 from = reached(i, n_, f_.mode);
-      return from < 0 ? value_ : line[from];
-    };
+    constexpr i64 kBlock = 256;
+    T add[kBlock], drop[kBlock];
     double sum = 0.0;
-    for (i64 k = 0; k < f_.size; ++k) sum += static_cast<double>(at(k - f_.before));
+    for (i64 k = 0; k < f_.size; k += kBlock) {
+      const i64 count = std::min(kBlock, f_.size - k);
+      numbers(line, k - f_.before, count, add);
+      for (i64 j = 0; j < count; ++j) sum += static_cast<double>(add[j]);
+    }
     const auto size = static_cast<double>(f_.size);
     out[0] = static_cast<T>(sum / size);
-    constexpr i64 kBlock = 256;
     // Result i takes number i + after in and i - 1 - before out.
     const i64 low = f_.before + 1, high = n_ - f_.after;
     for (i64 i = 1; i < n_;) {
@@ -336,8 +354,8 @@ class Along {
         continue;
       }
       const i64 count = std::min(kBlock, (i < low && low < high ? low : n_) - i);
-      T add[kBlock], drop[kBlock];
-      for (i64 j = 0; j < count; ++j) add[j] = at(i + j + f_.after), drop[j] = at(i + j - 1 - f_.before);
+      numbers(line, i + f_.after, count, add);
+      numbers(line, i - 1 - f_.before, count, drop);
       sum = of<T>().running_line(sum, add, drop, size, count, out + i);
       i += count;
     }
@@ -667,7 +685,7 @@ class Rows {
       std::fill_n(first - taps_.before, taps_.before + n_ + taps_.after, value_);
     } else {
       const S* from = x_ + number * n_;
-      if constexpr (std::is_same_v<S, T>) std::memcpy(first, from, static_cast<std::size_t>(n_) * sizeof(T));
+      if constexpr (std::is_same_v<S, T>) copy_numbers(from, n_, first);
       else for (i64 j = 0; j < n_; ++j) first[j] = static_cast<T>(from[j]);
       const auto past = [&](i64 j) {
         const i64 at = reached(j, n_, mode_);

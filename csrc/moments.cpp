@@ -7,6 +7,10 @@
 #include "lines.h"
 #include "pairwise.h"
 
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#endif
+
 namespace turbosci {
 namespace {
 
@@ -28,13 +32,65 @@ TURBO_CLONES double second_block(const double* x, double center, i64 lo, i64 n, 
   });
 }
 
-double other_block(const double* x, double center, double order, i64 lo, i64 n, double* widest) {
-  double held[128];
-  for (i64 i = 0; i < n; ++i) {
-    const double d = x[lo + i] - center;
-    *widest = std::max(*widest, std::abs(d));
-    held[i] = std::pow(d, order);
+#if defined(__x86_64__) && defined(__GNUC__) && defined(__GLIBC__)
+#define TURBOSCI_POWERS
+// d^3 or d^4 of four numbers in twice the precision, and bits that say which
+// of the rounded results may differ from pow's. Its error is below 0.55 units
+// in the last place (glibc's bound is 0.54), so where the exact power is within
+// 0.45 units of the nearest number, pow gives that one.
+__attribute__((target("avx2,fma"))) TURBO_INLINE int powers4(__m256d d, bool fourth, __m256d* out) {
+  const __m256d p = _mm256_mul_pd(d, d), e = _mm256_fmsub_pd(d, d, p);
+  const __m256d q = fourth ? p : d, h = _mm256_mul_pd(p, q);
+  const __m256d rest = _mm256_add_pd(_mm256_fmsub_pd(p, q, h), _mm256_mul_pd(fourth ? _mm256_add_pd(e, e) : e, q));
+  const __m256d r = _mm256_add_pd(h, rest), t = _mm256_sub_pd(rest, _mm256_sub_pd(r, h));
+  const __m256d minus = _mm256_set1_pd(-0.0), size = _mm256_andnot_pd(minus, r);
+  const __m256d power = _mm256_and_pd(r, _mm256_castsi256_pd(_mm256_set1_epi64x(0x7ff0000000000000)));
+  __m256d good = _mm256_cmp_pd(_mm256_andnot_pd(minus, t), _mm256_mul_pd(power, _mm256_set1_pd(0.45 * 0x1p-52)), _CMP_LT_OQ);
+  good = _mm256_and_pd(good, _mm256_cmp_pd(size, power, _CMP_NEQ_OQ));
+  good = _mm256_and_pd(good, _mm256_and_pd(_mm256_cmp_pd(size, _mm256_set1_pd(1e-250), _CMP_GT_OQ), _mm256_cmp_pd(size, _mm256_set1_pd(1e300), _CMP_LT_OQ)));
+  *out = r;
+  return ~_mm256_movemask_pd(good) & 15;
+}
+__attribute__((target("avx2,fma"))) void powers_twice(const double* d, i64 n, double order, double* out) {
+  const bool fourth = order == 4;
+  i64 i = 0;
+  for (; i + 4 <= n; i += 4) {
+    __m256d made;
+    const int odd = powers4(_mm256_loadu_pd(d + i), fourth, &made);
+    _mm256_storeu_pd(out + i, made);
+    for (int k = 0; odd >> k; ++k)
+      if (odd >> k & 1) out[i + k] = std::pow(d[i + k], order);
   }
+  for (; i < n; ++i) out[i] = std::pow(d[i], order);
+}
+#endif
+
+// out[i] = pow(d[i], order); d and out are apart.
+void powers_of(const double* d, i64 n, double order, double* out) {
+#ifdef TURBOSCI_POWERS
+  static const bool there = (__builtin_cpu_init(), __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"));
+  if (there && (order == 3 || order == 4)) return powers_twice(d, n, order, out);
+#endif
+  for (i64 i = 0; i < n; ++i) out[i] = std::pow(d[i], order);
+}
+
+TURBO_CLONES void differences(const double* x, double center, i64 n, double* to, double* widest) {
+  double most[4] = {*widest, *widest, *widest, *widest};
+  i64 i = 0;
+  for (; i + 4 <= n; i += 4)
+    for (i64 k = 0; k < 4; ++k) {
+      const double d = x[i + k] - center, size = std::abs(d);
+      to[i + k] = d;
+      most[k] = size > most[k] ? size : most[k];
+    }
+  for (; i < n; ++i) to[i] = x[i] - center, most[0] = std::max(most[0], std::abs(to[i]));
+  *widest = std::max(std::max(most[0], most[1]), std::max(most[2], most[3]));
+}
+
+double other_block(const double* x, double center, double order, i64 lo, i64 n, double* widest) {
+  double d[128], held[128];
+  differences(x + lo, center, n, d, widest);
+  powers_of(d, n, order, held);
   return block_sum(0, n, [&](i64 at) TURBO_LAMBDA { return held[at]; });
 }
 
@@ -57,7 +113,7 @@ int central_moment(const py::array& x, int axis, const py::array_t<double, py::a
   double* to = out.mutable_data();
   std::atomic<bool> close{false}, odd{false};
   const auto check = [&](double sum, double widest, i64 line) {
-    to[line] = sum / static_cast<double>(s.n);
+    to[line] = (0.0 + sum) / static_cast<double>(s.n);  // numpy starts at 0
     if (!std::isfinite(to[line])) odd = true;
     if (s.n > 1 && widest / std::abs(c[line]) < std::numeric_limits<double>::epsilon() * 10) close = true;
   };
@@ -82,14 +138,21 @@ int central_moment(const py::array& x, int axis, const py::array_t<double, py::a
       for (i64 g = lo; g < hi; ++g) {
         const i64 first = g % groups * kColumns, many = std::min(kColumns, s.inner - first), line = g / groups * s.inner + first;
         const double* p = a + g / groups * s.n * s.inner + first;
-        std::fill_n(sum, many, -0.0);
+        std::fill_n(sum, many, 0.0);
         std::fill_n(widest, many, 0.0);
-        for (i64 i = 0; i < s.n; ++i, p += s.inner)
+        double d[kColumns], held[kColumns];
+        for (i64 i = 0; i < s.n; ++i, p += s.inner) {
           for (i64 k = 0; k < many; ++k) {
-            const double d = p[k] - c[line + k];
-            widest[k] = std::max(widest[k], std::abs(d));
-            sum[k] += order == 2 ? d * d : std::pow(d, order);
+            d[k] = p[k] - c[line + k];
+            widest[k] = std::max(widest[k], std::abs(d[k]));
           }
+          if (order == 2)
+            for (i64 k = 0; k < many; ++k) sum[k] += d[k] * d[k];
+          else {
+            powers_of(d, many, order, held);
+            for (i64 k = 0; k < many; ++k) sum[k] += held[k];
+          }
+        }
         for (i64 k = 0; k < many; ++k) check(sum[k], widest[k], line + k);
       }
     });

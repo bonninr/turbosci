@@ -424,7 +424,7 @@ bool filter_on(const Array& sos, py::array& x, py::array& states) {
       double *line = at + i * n, *state = z + i * many;
       if (!cut.groups) return f.line(line, 1, line, 1, n, state);
       const auto kept = room<double>(n);
-      ranges(n, plan.after ? parts(n, n) : 1, [&](i64 lo, i64 hi) { std::copy(line + lo, line + hi, kept.get() + lo); });
+      ranges(n, plan.after ? parts(n, n) : 1, [&](i64 lo, i64 hi) { copy_numbers(line + lo, hi - lo, kept.get() + lo); });
       in_parts(f, {kept.get(), 1, line, 1}, n, cut, state);
     });
     return true;

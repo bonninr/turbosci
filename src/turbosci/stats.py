@@ -9,6 +9,7 @@ import scipy.stats._correlation as _correlation
 import scipy.stats._kde as _kde
 import scipy.stats._mannwhitneyu as _mannwhitneyu
 import scipy.stats._morestats as _morestats
+import scipy.stats._resampling as _resampling
 import scipy.stats._stats_py as _stats_py
 import scipy.stats._wilcoxon as _wilcoxon
 from scipy.linalg import solve_triangular
@@ -22,6 +23,7 @@ MIN_PAIRS = 1 << 18
 SOLVES = 1 << 8
 MIN_RANKS = 1 << 10
 MIN_MOMENTS = 1 << 10
+MIN_DRAWS = 1 << 15
 # Items worth the comparison before the first use of a loop.
 WORTH = 1 << 16
 
@@ -298,7 +300,47 @@ def _moment(original):
     return wrapper
 
 
+_HALF = (1 << 64) - 1
+
+
+def _drawn(sample, count, bits):
+    """count rows of numbers from the sample, as bits (a PCG64) says, or None."""
+    made = np.empty((count, len(sample)), sample.dtype)
+    with bits.lock:
+        now = bits.state
+        state, step = now["state"]["state"], now["state"]["inc"]
+        after = _core.resample(sample, state >> 64, state & _HALF, step >> 64, step & _HALF, bool(now["has_uint32"]), now["uinteger"], made)
+        if after is None:
+            return None
+        high, low, has, half = after
+        bits.state = {**now, "state": {"state": high << 64 | low, "inc": step}, "has_uint32": int(has), "uinteger": half}
+    return made
+
+
+def _bootstrap_resample(original):
+    def agrees():
+        ours, theirs = np.random.PCG64(1), np.random.PCG64(1)
+        rng = np.random.Generator(theirs)
+        for n, count in ((7, 11), (50_001, 3), (2, 1), (3, 1)):
+            x = np.arange(n) * 1.0
+            if _drawn(x, count, ours).tobytes() != x[rng.integers(0, n, (count, n))].tobytes() or repr(ours.state) != repr(theirs.state):
+                return False
+        return True
+
+    def wrapper(sample, n_resamples=None, rng=None, *, xp):
+        if type(sample) is np.ndarray and sample.ndim == 1 and sample.dtype.char in "dfl" and sample.flags.c_contiguous and type(n_resamples) is int and n_resamples > 0:
+            if type(rng) is np.random.Generator and type(rng.bit_generator) is np.random.PCG64 and 1 < len(sample) and n_resamples * len(sample) >= MIN_DRAWS:
+                if trusted("resample", agrees):
+                    made = _drawn(sample, n_resamples, rng.bit_generator)
+                    if made is not None:
+                        return made
+        return original(sample, n_resamples, rng, xp=xp)
+
+    return wrapper
+
+
 def install():
+    patch(_resampling, "_bootstrap_resample", _bootstrap_resample)
     patch(_stats_py, "_moment", _moment)
     patch(scipy.stats, "rankdata", _rankdata)
     for name, make in TESTS.items():

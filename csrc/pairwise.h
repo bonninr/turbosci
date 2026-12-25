@@ -1,5 +1,5 @@
 // Sums in the order of numpy: blocks of up to 128 numbers with eight running
-// sums, and halves of longer lines.
+// sums, and halves of longer lines. numpy adds the result to 0.
 #pragma once
 
 #include "clones.h"

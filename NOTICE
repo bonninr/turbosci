@@ -12,6 +12,16 @@ the formulas, the coefficients and the order of the sums of these works:
 - ducc (csrc/fourier*), which scipy.fft is made of: the factors of a length,
   the roots of unity and the sums of each factor.
   Copyright (C) 2010-2024 Max-Planck-Society, by Martin Reinecke
+- scipy.cluster.hierarchy (csrc/tree.cpp): chains of nearest neighbours, the
+  distances of joined clusters and the numbers they get.
+  Copyright (C) Damian Eads, 2007-2008
+- scipy.integrate (csrc/ode.cpp): the steps of explicit Runge-Kutta methods.
+- MINPACK (csrc/fit.cpp), by Jorge More, Burton Garbow and Kenneth Hillstrom,
+  in the version of scipy.optimize: the steps of lmdif and the order of its sums.
+  This product includes software developed by the University of Chicago, as
+  Operator of Argonne National Laboratory.
+- numpy.random (csrc/resample.cpp): how integers below a bound are drawn from
+  PCG64, after M. E. O'Neill and D. Lemire.
 - Boost.Math (csrc/special.inl): the coefficients of psi between 1 and 2.
   (C) Copyright John Maddock 2006.
 

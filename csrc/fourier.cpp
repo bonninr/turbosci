@@ -15,7 +15,9 @@
 
 #include "arrays.h"
 #include "clones.h"
+#include "held.h"
 #include "pairwise.h"
+#include "steps.h"
 
 #if defined(__x86_64__) && defined(__GNUC__)
 #include <immintrin.h>
@@ -57,7 +59,7 @@ class Roots {
     to.resize(static_cast<std::size_t>(2 * count));
     to[0] = 1, to[1] = 0;
     for (i64 k = 1; k < count; ++k) {
-      // By the eighth of the circle that it is in; k * step <= n / 2 + 1.
+      // By the eighth of the circle that it is in; k * step <= n / 2.
       i64 x = 8 * k * step;
       const bool left = x >= 2 * n_;
       if (left) x -= 2 * n_;
@@ -67,6 +69,7 @@ class Roots {
       double* at = to.data() + 2 * k;
       if (!left) at[0] = past ? s : c, at[1] = past ? c : s;
       else at[0] = past ? -c : -s, at[1] = past ? s : c;
+      if (2 * k * step == n_) at[1] = -0.0;  // from the half below
     }
   }
 
@@ -470,11 +473,11 @@ py::object fourier(const py::array& x, int axis, py::array& y, bool forward, dou
       };
       if (lines >= api().threads()) {
         ranges(lines, parts(lines, work), [&](i64 lo, i64 hi) {
-          const auto held = room<double>(2 * plan->inner);
+          const Held held(2 * plan->inner);
           for (i64 l = lo; l < hi && right; ++l) line(l, held.get());
         });
       } else {
-        const auto held = room<double>(2 * plan->inner);
+        const Held held(2 * plan->inner);
         for (i64 l = 0; l < lines && right; ++l) line(l, held.get());
       }
     } else {
@@ -532,13 +535,188 @@ bool mirror(py::array& y, int half) {
   return true;
 }
 
+// ---- There and back --------------------------------------------------------
+
+// The lines of an array along one axis, of which those next to each other in
+// `alike` have neighbouring numbers too. Axes of one place are walked in place.
+struct Lines {
+  std::vector<i64> shape, steps;
+  const double* data;
+  i64 n, step;
+
+  Lines(const py::array& x, int axis, const py::array& alike) : data(static_cast<const double*>(x.data())), n(x.shape(axis)), step(x.strides(axis) / 8) {
+    for (int k = 0; k < x.ndim(); ++k)
+      if (k != axis) shape.push_back(alike.shape(k)), steps.push_back(x.shape(k) == 1 ? 0 : x.strides(k) / 8);
+  }
+  i64 place(i64 line) const {
+    i64 at = 0;
+    for (std::size_t k = shape.size(); k-- > 0; line /= shape[k]) at += line % shape[k] * steps[k];
+    return at;
+  }
+  // The first numbers of a line, then zeros.
+  void copy(i64 at, i64 many, double* to) const {
+    const i64 given = std::min(many, n);
+    const double* from = data + at;
+    ranges(many, parts(many, many), [&](i64 lo, i64 hi) {
+      const i64 end = std::clamp(given, lo, hi);
+      if (step == 1) copy_numbers(from + lo, end - lo, to + lo);
+      else
+        for (i64 i = lo; i < end; ++i) to[i] = from[i * step];
+      std::fill(to + end, to + hi, 0.0);
+    });
+  }
+};
+
+bool steps_of_whole_numbers(const py::array& x) {
+  for (int k = 0; k < x.ndim(); ++k)
+    if (x.strides(k) % 8) return false;
+  return x.size() > 0;
+}
+
+// One line, or `ways` short ones: half the spectrum of real numbers and back,
+// both from place to place in the same memory.
+bool there_and_back(const Plan& plan, Kind kind, double factor, const Bench* bench, i64 width, double* x, double* held) {
+  const bool ahead = kind == Kind::ahead;
+  const Task task{plan, kind, ahead, false, factor, ahead ? 1 : 2, ahead ? 2 : 1};
+  if (plan.is_long()) return long_real(task, x, x, held);
+  const double* from[kMostWays];
+  double* to[kMostWays];
+  for (i64 k = 0; k < loops().fourier.ways; ++k) from[k] = to[k] = x + k * width;
+  return short_lines(task, *bench, from, to);
+}
+
+// Places first ... of the circular convolution of the lines of a and b, with
+// zeros up to n numbers. An axis of one place goes with every place of the
+// other's. False if this is not for us or a number is not finite.
+bool convolve(const py::array& a, const py::array& b, int axis, i64 n, i64 first, bool fused, double factor, py::array& out) {
+  const int d = static_cast<int>(out.ndim());
+  for (const py::array* x : {&a, &b, static_cast<const py::array*>(&out)})
+    if (x->ndim() != d || !is_wide<double>(*x) || !steps_of_whole_numbers(*x)) return false;
+  if (axis < 0 || axis >= d || !out.writeable() || first < 0 || first + out.shape(axis) > n || a.shape(axis) > n || b.shape(axis) > n) return false;
+  for (int k = 0; k < d; ++k)
+    if (k != axis && !((a.shape(k) == out.shape(k) || a.shape(k) == 1) && (b.shape(k) == out.shape(k) || b.shape(k) == 1))) return false;
+  if (!Plan::fits(n, true, d == 1)) return false;
+  const auto plan = plan_of(n, true, d == 1);
+  const Lines one(a, axis, out), two(b, axis, out), made(out, axis, out);
+  auto* to = static_cast<double*>(out.mutable_data());
+  const i64 ways = plan->is_long() ? 1 : loops().fourier.ways, lines = out.size() / made.n, groups = (lines + ways - 1) / ways;
+  const i64 width = (n + 9) / 8 * 8, bins = n / 2 + 1;
+  std::atomic<bool> right{true};
+  const py::gil_scoped_release free;
+  const i64 count = lines >= api().threads() || !plan->is_long() ? parts(groups, 24 * lines * n) : 1;
+  ranges(groups, count, [&](i64 lo, i64 hi) {
+    const Held held((2 * ways + 1) * width);
+    const Bench bench(plan->is_long() ? 0 : n + 2);
+    double *x = held.get(), *y = x + ways * width, *more = y + ways * width;
+    i64 there[kMostWays];
+    bool known = false;
+    for (i64 g = lo; g < hi && right; ++g) {
+      i64 from[kMostWays];
+      for (i64 k = 0; k < ways; ++k) from[k] = std::min(g * ways + k, lines - 1);
+      for (i64 k = 0; k < ways; ++k) one.copy(one.place(from[k]), n, x + k * width);
+      bool good = there_and_back(*plan, Kind::ahead, 1.0, &bench, width, x, more);
+      bool same = known;
+      for (i64 k = 0; k < ways; ++k) same = same && there[k] == two.place(from[k]);
+      if (!same) {
+        for (i64 k = 0; k < ways; ++k) {
+          there[k] = two.place(from[k]);
+          two.copy(there[k], n, y + k * width);
+        }
+        good = good && there_and_back(*plan, Kind::ahead, 1.0, &bench, width, y, more);
+        known = true;
+      }
+      for (i64 k = 0; good && k < ways; ++k) good = product_line(x + k * width, y + k * width, bins, fused);
+      good = good && there_and_back(*plan, Kind::back, factor, &bench, width, x, more);
+      if (!good) {
+        right = false;
+        break;
+      }
+      for (i64 k = 0; k < ways && g * ways + k < lines; ++k) {
+        double* place = to + made.place(from[k]);
+        const double* p = x + k * width + first;
+        ranges(made.n, parts(made.n, made.n), [&](i64 i, i64 end) {
+          if (made.step == 1) copy_numbers(p + i, end - i, place + i);
+          else
+            for (; i < end; ++i) place[i * made.step] = p[i];
+        });
+      }
+    }
+  });
+  return right;
+}
+
+// The analytic signals of the lines of x, cut or with zeros to the length of
+// out: the spectrum with twice its first half and nothing in its second.
+bool analytic(const py::array& x, int axis, double factor, py::array& out) {
+  const int d = static_cast<int>(out.ndim());
+  if (x.ndim() != d || !is_wide<double>(x) || !is_wide<std::complex<double>>(out) || !plain(out) || !steps_of_whole_numbers(x)) return false;
+  if (axis < 0 || axis >= d || !out.writeable()) return false;
+  const i64 n = out.shape(axis);
+  for (int k = 0; k < d; ++k)
+    if (k != axis && x.shape(k) != out.shape(k)) return false;
+  const bool alone = d == 1;
+  if (!Plan::fits(n, true, alone) || !Plan::fits(n, false, alone)) return false;
+  const auto real = plan_of(n, true, alone), whole = plan_of(n, false, alone);
+  const Lines given(x, axis, out), made(out, axis, out);
+  auto* to = static_cast<double*>(out.mutable_data());
+  const bool is_long = real->is_long() || whole->is_long(), next = made.step == 2;
+  const i64 ways = is_long ? 1 : loops().fourier.ways, lines = out.size() / n, groups = (lines + ways - 1) / ways, width = 2 * n + 8;
+  std::atomic<bool> right{true};
+  const py::gil_scoped_release free;
+  const i64 count = lines >= api().threads() || !is_long ? parts(groups, 24 * lines * n) : 1;
+  ranges(groups, count, [&](i64 lo, i64 hi) {
+    const Held held(2 * n + ways * width);
+    const Bench bench(2 * n + 2), several(is_long ? (2 * n + 2) : 0);
+    const FourierLoops& f = loops().fourier;
+    for (i64 g = lo; g < hi && right; ++g) {
+      double *line[kMostWays], *place[kMostWays];
+      const double* from[kMostWays];
+      for (i64 k = 0; k < f.ways; ++k) {
+        const i64 l = std::min(g * ways + std::min(k, ways - 1), lines - 1);
+        place[k] = to + made.place(l);
+        // In the results, or where they are not in a row or not wanted, beside.
+        line[k] = next && g * ways + k < lines && k < ways ? place[k] : held.get() + 2 * n + std::min(k, ways - 1) * width;
+        from[k] = line[k];
+        if (k < ways) given.copy(given.place(l), n, line[k]);
+      }
+      const auto pass = [&](const Plan& plan, Kind kind, bool forward, double scale) {
+        const Task task{plan, kind, forward, false, scale, kind == Kind::ahead ? 1 : 2, 2};
+        if (plan.is_long()) return kind == Kind::ahead ? long_real(task, line[0], line[0], held.get()) : long_line(plan, line[0], false, scale, line[0], held.get());
+        if (!is_long) return short_lines(task, bench, from, line);
+        // One of the two is long: the other for the same line in each lane.
+        const double* same[kMostWays];
+        double* all[kMostWays];
+        for (i64 k = 0; k < f.ways; ++k) same[k] = line[0], all[k] = line[0];
+        return short_lines(task, several, same, all);
+      };
+      bool good = pass(*real, Kind::ahead, true, 1.0);
+      for (i64 k = 0; good && k < ways; ++k) {
+        // These two are their own conjugates.
+        line[k][1] = -0.0;
+        if (n % 2 == 0) line[k][n + 1] = -0.0;
+        std::fill(line[k] + 2 * (n / 2 + 1), line[k] + 2 * n, 0.0);
+        one_sided_line(line[k], n, (n + 1) / 2, n / 2 + 1);
+      }
+      good = good && pass(*whole, Kind::complex, false, factor);
+      if (!good) {
+        right = false;
+        break;
+      }
+      if (!next)
+        for (i64 k = 0; k < ways && g * ways + k < lines; ++k)
+          for (i64 i = 0; i < n; ++i) place[k][i * made.step] = line[k][2 * i], place[k][i * made.step + 1] = line[k][2 * i + 1];
+    }
+  });
+  return right;
+}
+
 // ---- Spectra of the segments of a signal -----------------------------------
 
 TURBO_CLONES double plain_block(const double* x, i64 lo, i64 n) {
   return block_sum(lo, n, [x](i64 i) TURBO_LAMBDA { return x[i]; });
 }
 double sum_of(const double* x, i64 n) {
-  return halves(0, n, [x](i64 lo, i64 many) { return plain_block(x, lo, many); });
+  return 0.0 + halves(0, n, [x](i64 lo, i64 many) { return plain_block(x, lo, many); });
 }
 
 TURBO_CLONES void windowed(const double* x, double mean, const double* window, i64 n, double* to) {
@@ -601,7 +779,7 @@ bool some_segments(const Segments& s, const double* x, i64 along, i64 lo, i64 hi
         from = line.get();
       }
       if (s.level) {
-        double sum = -0.0;
+        double sum = 0.0;
         if (s.by_blocks) sum = sum_of(from, w);
         else
           for (i64 i = 0; i < w; ++i) sum += from[i];
@@ -742,6 +920,9 @@ void add_fourier(py::module_& m) {
   m.def("fourier", &fourier, py::arg("x"), py::arg("axis"), py::arg("y").noconvert(), py::arg("forward"), py::arg("factor"), py::arg("mirrored") = false, py::arg("limit") = 0.0);
   m.def("fourier_segments", &segments, py::arg("x"), py::arg("window"), py::arg("step"), py::arg("n"), py::arg("level"), py::arg("by_blocks"),
         py::arg("made"), py::arg("fused"), py::arg("scale"), py::arg("out").noconvert(), py::arg("averaged") = 0);
+  m.def("fourier_convolve", &convolve, py::arg("a"), py::arg("b"), py::arg("axis"), py::arg("n"), py::arg("first"), py::arg("fused"), py::arg("factor"),
+        py::arg("out").noconvert());
+  m.def("fourier_analytic", &analytic, py::arg("x"), py::arg("axis"), py::arg("factor"), py::arg("out").noconvert());
   m.def("fourier_mirror", &mirror, py::arg("y").noconvert(), py::arg("half"));
   m.def("has_fourier", [](i64 n, bool real, bool alone) { return Plan::fits(n, real, alone); });
 }

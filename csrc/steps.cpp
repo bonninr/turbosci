@@ -2,10 +2,12 @@
 // signal, and the spectrum of an analytic signal.
 #include "steps.h"
 
+#include <bit>
 #include <complex>
 #include <vector>
 
 #include "arrays.h"
+#include "clones.h"
 #include "image_loops.h"
 #include "pool.h"
 
@@ -25,7 +27,7 @@ struct Row {
     if (widen) {
       size == 8 ? wide<double>(from, n, to) : wide<float>(from, n, to);
     } else if (step == size) {
-      std::memcpy(to, from, static_cast<std::size_t>(n * size));
+      copy_bytes(to, from, static_cast<std::size_t>(n * size));
     } else {
       size == 4 ? apart<float>(from, n, to) : size == 8 ? apart<double>(from, n, to) : apart<std::complex<double>>(from, n, to);
     }
@@ -234,17 +236,21 @@ void products(T* a, i64 a_step, const T* b, i64 b_step, i64 rows, i64 n, bool fu
   (void)fused;
 }
 
+bool may_fuse() {
+#ifdef TURBOSCI_FUSED
+  __builtin_cpu_init();
+  return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+  return false;
+#endif
+}
+
 // a *= b for complex matrices whose rows lie next to each other.
 bool product(py::array& a, const py::array& b, bool fused) {
   if (a.ndim() != 2 || b.ndim() != 2 || a.shape(0) != b.shape(0) || a.shape(1) != b.shape(1) || !a.writeable()) return false;
   const i64 item = a.itemsize();
   if ((item != 8 && item != 16) || !plain_rows(a, 'c') || !plain_rows(b, 'c') || b.itemsize() != item) return false;
-#ifdef TURBOSCI_FUSED
-  __builtin_cpu_init();
-  if (fused && !(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))) return false;
-#else
-  if (fused) return false;
-#endif
+  if (fused && !may_fuse()) return false;
   void* x = a.mutable_data();
   const void* y = b.data();
   const i64 rows = a.shape(0), n = a.shape(1), half = item / 2, xs = a.strides(0) / half, ys = b.strides(0) / half;
@@ -287,9 +293,58 @@ bool scaled(py::array& out, const py::array& x, double factor, i64 total) {
   return true;
 }
 
+// Bit k: whether x[k - 1] < x[k] >= x[k + 1], for 64 numbers.
+TURBO_CLONES std::uint64_t tops(const double* x) {
+  std::uint8_t flags[64];
+  for (int k = 0; k < 64; ++k) flags[k] = static_cast<std::uint8_t>(x[k - 1] < x[k]) & static_cast<std::uint8_t>(x[k + 1] <= x[k]);
+  std::uint64_t bits = 0;
+  for (int b = 0; b < 8; ++b) {
+    std::uint64_t eight = 0;
+    for (int k = 0; k < 8; ++k) eight |= static_cast<std::uint64_t>(flags[8 * b + k]) << (8 * k);
+    bits |= (eight * 0x0102040810204080U >> 56) << (8 * b);  // one bit of each byte
+  }
+  return bits;
+}
+
+// The middles, first and last numbers of the maxima of a line, a maximum being
+// one or more equal numbers between smaller ones. None if left undone.
+py::object local_maxima(const py::array& x) {
+  if (x.ndim() != 1 || !is_type<double>(x) || !plain(x)) return py::none();
+  const auto* p = static_cast<const double*>(x.data());
+  const i64 last = x.size() - 1;
+  const auto starts = room<i64>(x.size() / 2 + 1), ends = room<i64>(x.size() / 2 + 1);
+  i64 count = 0;
+  const auto look = [&](i64 i) {
+    i64 after = i + 1;
+    while (after < last && p[after] == p[i]) ++after;
+    if (p[after] < p[i]) starts[count] = i, ends[count++] = after - 1;
+  };
+  i64 i = 1;
+  for (; i + 64 <= last; i += 64)
+    for (std::uint64_t bits = tops(p + i); bits; bits &= bits - 1) look(i + std::countr_zero(bits));
+  for (; i < last; ++i)
+    if (p[i - 1] < p[i]) look(i);
+  py::array_t<std::intptr_t> middle(count), left(count), right(count);
+  auto *m = middle.mutable_data(), *l = left.mutable_data(), *r = right.mutable_data();
+  for (i64 k = 0; k < count; ++k) m[k] = (starts[k] + ends[k]) / 2, l[k] = starts[k], r[k] = ends[k];
+  return py::make_tuple(middle, left, right);
+}
+
 }  // namespace
 
+void one_sided_line(double* line, i64 n, i64 twice, i64 none) {
+  Shape s;
+  s.n = n;
+  one_sided_as(line, s, twice, none);
+}
+bool product_line(double* a, const double* b, i64 n, bool fused) {
+  if (fused && !may_fuse()) return false;
+  products(a, 0, b, 0, 1, n, fused);
+  return true;
+}
+
 void add_steps(py::module_& m) {
+  m.def("local_maxima", &local_maxima);
   m.def("fill", &fill, py::arg("out").noconvert(), py::arg("x").noconvert());
   m.def("one_sided", &one_sided, py::arg("x").noconvert(), py::arg("axis"), py::arg("twice"), py::arg("none"));
   m.def("product", &product, py::arg("a").noconvert(), py::arg("b").noconvert(), py::arg("fused"));

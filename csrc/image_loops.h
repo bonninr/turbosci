@@ -138,6 +138,12 @@ struct Loops {
   // apart, and sum += value * (part * norm).
   void (*exponents)(const double* x, const double* places, i64 d, i64 step, i64 n, double* out);
   void (*add_part)(const double* part, double value, double norm, i64 n, double* sum);
+  // With rows of eight numbers: sum += v[i] * row i, in order; row i -= by *
+  // v[i], and the number `next` of it to line[i] and its square to *squares;
+  // the sums of all squares.
+  void (*against)(const double* v, const double* rows, i64 n, double* sum);
+  void (*without)(const double* v, const double* by, double* rows, i64 n, i64 next, double* line, double* squares);
+  void (*squares)(const double* rows, i64 n, double* sum);
   // Copies whole cache lines past the caches; `to` starts one.
   void (*stream)(void* to, const void* from, i64 bytes);
   FourierLoops fourier;

@@ -13,6 +13,7 @@ import weakref
 import numpy as np
 import scipy.fft
 import scipy.fft._duccfft.basic as _fft
+import scipy.signal._signaltools as _signaltools
 from turbonum import split
 
 from . import _core
@@ -21,6 +22,9 @@ from ._common import trusted
 # Lines that fill the vector registers of scipy's C code.
 LANES = 16
 MIN_SIZE = 1 << 18
+# Numbers of lines for our own loops, and those worth the comparison.
+MIN_LINE = 1 << 10
+WORTH = 1 << 16
 # Bytes of the spectra that are worked on together, at least.
 SLAB = 1 << 24
 
@@ -53,13 +57,22 @@ def _groups(used, n):
     return n if used > whole else -(-used // LANES) * LANES
 
 
-def _product(a, b):
-    """a *= b"""
+def _fusion():
+    """Whether numpy rounds products of complex numbers once; None if neither
+    way of our own is its."""
     for fused in (True, False):
         if trusted(f"product {fused}", lambda fused=fused: _product_agrees(fused)):
-            _core.product(a, b, fused)
-            return
-    a[...] = a * b
+            return fused
+    return None
+
+
+def _product(a, b):
+    """a *= b"""
+    fused = _fusion()
+    if fused is None:
+        a[...] = a * b
+    else:
+        _core.product(a, b, fused)
 
 
 def _same_product(a, b, fused) -> bool:
@@ -159,6 +172,65 @@ def _convolve(a, b, axes, shape):
     return _convolve_both(a, b, shape, fast) if list(axes) == [0, 1] else None
 
 
+def _doubles(*arrays) -> bool:
+    return all(type(x) is np.ndarray and x.dtype == np.float64 and x.dtype.isnative and x.ndim and x.size for x in arrays)
+
+
+def _own_line(a, b, axis, n, first, out):
+    """The convolution along one axis by our own loops, or None."""
+    fused = _fusion()
+    if fused is None or not _core.fourier_convolve(a, b, axis, n, first, fused, float(1 / np.longdouble(n)), out):
+        return None
+    return out
+
+
+def _lines_agree() -> bool:
+    r = np.random.default_rng(0)
+    for one, two in (((3, 70), (3, 51)), ((3, 70), (1, 51)), ((800,), (201,))):
+        a, b = r.normal(size=one), r.normal(size=two)
+        n = scipy.fft.next_fast_len(one[-1] + two[-1] - 1, True)
+        made = scipy.fft.irfft(scipy.fft.rfft(a, n) * scipy.fft.rfft(b, n), n)
+        own = _own_line(a, b, a.ndim - 1, n, 0, np.empty((*one[:-1], n)))
+        if own is None or own.tobytes() != made.tobytes():
+            return False
+    return True
+
+
+def fftconvolve(original):
+    """Along one axis, straight to the part that is asked for."""
+
+    def own(in1, in2, mode, axes):
+        try:
+            a, b, axes = _signaltools._init_freq_conv_axes(in1, in2, mode, axes, sorted_axes=False)
+        except Exception:
+            return None  # scipy tells
+        if len(axes) != 1:
+            return None
+        axis, full = int(axes[0]), [max(m, n) for m, n in zip(a.shape, b.shape)]
+        full[axis] = a.shape[axis] + b.shape[axis] - 1
+        shape = full
+        if mode == "same":
+            shape = list(a.shape)
+        elif mode == "valid":
+            shape = [*full]
+            shape[axis] = a.shape[axis] - b.shape[axis] + 1
+        if any(m != n for k, (m, n) in enumerate(zip(shape, full)) if k != axis) or not 0 < shape[axis] <= full[axis]:
+            return None
+        n = scipy.fft.next_fast_len(full[axis], True)
+        if not _core.has_fourier(n, True, a.ndim == 1) or not trusted("lines", _lines_agree, a.size, WORTH):
+            return None
+        return _own_line(a, b, axis, n, (full[axis] - shape[axis]) // 2, np.empty(shape))
+
+    def wrapper(in1, in2, mode="full", axes=None):
+        if _doubles(in1, in2) and in1.ndim == in2.ndim and max(in1.size, in2.size) >= MIN_LINE and type(mode) is str and mode in ("full", "same", "valid"):
+            made = own(in1, in2, mode, axes)
+            if made is not None:
+                return made
+        return original(in1, in2, mode, axes)
+
+    return wrapper
+
+
 _last = threading.local()
 
 
@@ -177,6 +249,14 @@ def freq_domain_conv(original):
             if made is not None:
                 _last.made = weakref.ref(made)
                 return made
+        if not calc_fast_len and len(axes) == len(shape) == 1 and _doubles(in1, in2) and in1.ndim == in2.ndim and max(in1.size, in2.size) >= MIN_LINE:
+            # Pieces of a long line against a short one.
+            axis, n = int(axes[0]) % in1.ndim, int(shape[0])
+            whole = [n if k == axis else max(sizes) for k, sizes in enumerate(zip(in1.shape, in2.shape))]
+            if _core.has_fourier(n, True, in1.ndim == 1) and trusted("lines", _lines_agree, in1.size, WORTH):
+                made = _own_line(in1, in2, axis, n, 0, np.empty(whole))
+                if made is not None:
+                    return made
         return original(xp, in1, in2, axes, shape, calc_fast_len)
 
     return wrapper

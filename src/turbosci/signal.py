@@ -11,6 +11,7 @@ import scipy.fft._duccfft as _duccfft
 import scipy.fft._duccfft.basic as _fft
 import scipy.fft._duccfft.helper as _fft_helper
 import scipy.signal
+import scipy.signal._peak_finding as _peak_finding
 import scipy.signal._signaltools as _signaltools
 import scipy.signal._upfirdn as _upfirdn
 from turbonum import split, threads
@@ -25,6 +26,7 @@ MIN_FFT = 1 << 18
 MIN_OWN_FFT = 1 << 13
 # Numbers worth the comparison before the first use of the transforms.
 WORTH = 1 << 16
+MIN_LINE = 1 << 10
 MIN_LINES = 1 << 10
 
 
@@ -513,11 +515,32 @@ def _hilbert(original):
             return None
         return scipy.fft.ifft(found, axis=axis)
 
+    def straight(x, N, axis):
+        """From end to end by our own loops, or None."""
+        axis, shape = axis % x.ndim, list(x.shape)
+        shape[axis] = N = shape[axis] if N is None else N
+        if not all(_core.has_fourier(N, real, x.ndim == 1) for real in (True, False)) or not trusted("analytic", straight_agrees, x.size, WORTH):
+            return None
+        made = np.empty(shape, complex)
+        return made if _core.fourier_analytic(x, axis, float(1 / np.longdouble(N)), made) else None
+
+    def straight_agrees():
+        r = np.random.default_rng(0)
+        for x in (r.normal(size=(5, 90)), r.normal(size=(3, 96)), r.normal(size=1200)):
+            made = np.empty(x.shape, complex)
+            if not _core.fourier_analytic(x, x.ndim - 1, float(1 / np.longdouble(x.shape[-1])), made) or made.tobytes() != original(x).tobytes():
+                return False
+        return True
+
     def agrees():
         x = np.random.default_rng(0).normal(size=(17, 40)) - 1
         return all(original(x, N, axis).tobytes() == own(x, N, axis).tobytes() for N in (None, 21, 50) for axis in (0, 1, -1))
 
     def wrapper(x, N=None, axis=-1):
+        if _large(x, MIN_LINE) and x.dtype.char == "d" and (N is None or type(N) is int and N > 0) and type(axis) is int and -x.ndim <= axis < x.ndim:
+            found = straight(x, N, axis)
+            if found is not None:
+                return found
         if _large(x) and x.dtype.kind == "f" and x.ndim > 1 and (N is None or type(N) is int and N > 0):
             if type(axis) is int and -x.ndim <= axis < x.ndim and trusted("hilbert", agrees):
                 if axis in (-1, 1) and spectra.fits(x):
@@ -530,9 +553,19 @@ def _hilbert(original):
     return wrapper
 
 
+def _maxima(original):
+    def wrapper(x):
+        found = _core.local_maxima(x) if type(x) is np.ndarray else None
+        return original(x) if found is None else found
+
+    return wrapper
+
+
 def install():
+    patch(_peak_finding, "_local_maxima_1d", _maxima)
     for module in (scipy.signal, _signaltools):
         patch(module, "hilbert", _hilbert)
+        patch(module, "fftconvolve", spectra.fftconvolve)
     patch(_signaltools, "xp_copy", _copy)
     patch(_fft, "_fix_shape", _fix_shape)
     patch(_fft_helper, "_fix_shape", _fix_shape)

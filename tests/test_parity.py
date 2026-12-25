@@ -1,17 +1,22 @@
 """Every accelerated call against scipy itself, bit for bit."""
+import gc
 import itertools
 import os
 import platform
 import subprocess
 import sys
 import warnings
+import weakref
 
 import numpy as np
 import pytest
 import scipy
+import scipy.cluster.hierarchy as hierarchy
 import scipy.fft as fft
+import scipy.integrate as integrate
 import scipy.interpolate as interpolate
 import scipy.ndimage as ndi
+import scipy.optimize as optimize
 import scipy.signal as signal
 import scipy.special as special
 import scipy.stats as stats
@@ -40,8 +45,13 @@ LEAST = {
     "signal.MIN_FFT": 1 << 16,
     "signal.MIN_OWN_FFT": 1,
     "segments.MIN_SEGMENTS": 1,
+    "regions.MIN_POINTS": 1,
+    "cluster.MIN_POINTS": 1,
+    "signal.MIN_LINE": 1,
+    "spectra.MIN_LINE": 1,
     "stats.MIN_PAIRS": 1 << 16,
     "stats.MIN_MOMENTS": 1,
+    "stats.MIN_DRAWS": 1,
     "_common.PATIENT": False,
 }
 
@@ -55,6 +65,8 @@ def _clean(monkeypatch):
     yield
     turbosci.uninstall()
     turbosci.set_threads(0)
+    if platform.machine() in ("x86_64", "AMD64"):  # else scipy does the work, and the tests show nothing
+        assert not [name for name, same in turbosci._common._trusted.items() if not same]
 
 
 def outcome(f):
@@ -720,6 +732,114 @@ def test_spectra(name, data):
     check(lambda: SPECTRA[name](x.reshape(-1)[:3000], 0))
 
 
+def _blobs(r, shape, share):
+    x = ndi.gaussian_filter(r.normal(size=shape), 1.5)
+    return x < np.quantile(x, share)
+
+
+PLANES = [(1,), (70,), (5000,), (1, 1), (1, 90), (90, 1), (63, 64), (300, 257), (3, 4000), (2000, 3), (9, 20, 70), (40, 30, 64), (3, 5, 7, 66)]
+
+
+@pytest.mark.parametrize("shape", PLANES)
+def test_regions(shape):
+    r = np.random.default_rng(70)
+    d = len(shape)
+    for share in (0.0, 0.02, 0.4, 0.6, 0.97, 1.0):
+        for x in (_blobs(r, shape, share), r.random(shape) < share):
+            forms = [ndi.generate_binary_structure(d, k) for k in range(1, d + 1)]
+            odd = r.random((3,) * d) < 0.5
+            for structure in (None, *forms, odd | odd[(slice(None, None, -1),) * d], odd, np.zeros((3,) * d), np.ones((3,) * (d + 1)), [1, 1, 1], np.ones((5,) * d)):
+                check(lambda: ndi.label(x, structure))
+                check(lambda: ndi.binary_fill_holes(x, structure))
+                for iterations in (0, 2, 3, 14):
+                    check(lambda: (ndi.binary_opening(x, structure, iterations), ndi.binary_dilation(x, structure, iterations, border_value=1)))
+            among = r.random(shape) < 0.7
+            check(lambda: ndi.binary_propagation(x & among, mask=among))
+            check(lambda: ndi.binary_propagation(x, forms[-1], among))
+            check(lambda: ndi.binary_erosion(x, None, -1, among, border_value=1))
+            check(lambda: (ndi.binary_erosion(x, None, 3, among), ndi.binary_erosion(x, None, 3, among.astype(int)), ndi.binary_dilation(x, None, 2, among[..., :1])))
+            check(lambda: (ndi.binary_erosion(x, iterations=2, origin=1), ndi.binary_erosion(x, iterations=2, brute_force=True), ndi.binary_erosion(x, iterations=2, axes=0)))
+            for y in (x.astype(float), np.where(x, np.nan, -0.0), x.astype("u1") * 7, np.asfortranarray(x), x[..., ::-1]):
+                check(lambda: (ndi.label(y), ndi.binary_erosion(y, iterations=2), ndi.distance_transform_edt(y)))
+            check(lambda: (ndi.label(x, output=np.int64), ndi.label(x, output=np.uint8), ndi.binary_erosion(x, iterations=2, output=np.int8)))
+
+
+@pytest.mark.parametrize("shape", PLANES)
+def test_distances_to_the_outside(shape):
+    r = np.random.default_rng(71)
+    d = len(shape)
+    one = np.ones(shape, bool)
+    one[(0,) * d] = False
+    for x in (one, one[(slice(None, None, -1),) * d].copy(), np.ones(shape), *(_blobs(r, shape, share) for share in (0.1, 0.5, 0.95)), *(r.random(shape) < share for share in (0.5, 0.9, 0.999))):
+        check(lambda: ndi.distance_transform_edt(x))
+        check(lambda: ndi.distance_transform_edt(x, return_indices=True))
+        for sampling in (0.3, 1, [1.7, 0.2, 3, 1.1][:d], [0.1] * d, (2,) * d, -1.0, 0, [1.0] * (d + 1), np.full(d, 0.4), [np.inf] * d):
+            check(lambda: ndi.distance_transform_edt(x, sampling))
+            check(lambda: ndi.distance_transform_edt(x, sampling, False, True))
+        check(lambda: ndi.distance_transform_edt(x, return_distances=False))
+        far, near = np.empty(shape), np.empty((d, *shape), np.int32)
+        check(lambda: (ndi.distance_transform_edt(x, distances=far), far.copy(), ndi.distance_transform_edt(x, None, False, True, indices=near), near.copy()))
+
+
+@pytest.mark.parametrize("shape", PLANES)
+def test_sums_of_regions(shape):
+    r = np.random.default_rng(72)
+    labels, _ = ndi.label(_blobs(r, shape, 0.4))
+    x = r.normal(size=shape)
+    every = [labels, labels.astype(np.int64), r.integers(0, 3, shape), r.integers(0, x.size, shape), labels.astype("u1"), labels - 1, labels * 10**6, labels * 1.0, np.asfortranarray(labels), np.zeros(shape, int)]
+    for where in every:
+        for y in (x, x.astype("f4"), (x * 9).astype(int), (x * 9).astype("i1"), x > 0, (x * 9).astype("u8"), x + 1j, np.where(x > 3, np.nan, x), np.where(x > 1, np.inf, x)):
+            for index in (np.arange(1, labels.max() + 1), [2, 0, -1, 10**7, 2], [[1, 2], [3, 1]], 1, None, [], [1.0, 2.5], (1, 2)):
+                check(lambda: (ndi.sum_labels(y, where, index), ndi.mean(y, where, index)))
+                check(lambda: ndi.center_of_mass(y, where, index))
+                check(lambda: ndi.variance(y, where, index))
+    check(lambda: (ndi.sum_labels(x), ndi.mean(x), ndi.center_of_mass(x)))
+    check(lambda: ndi.mean(x[:1], labels, [1, 2]))
+
+
+@pytest.mark.parametrize("mode", ["full", "same", "valid"])
+def test_convolution_of_lines(mode):
+    r = np.random.default_rng(68)
+    sizes = [((n,), (m,)) for n in (1, 7, 40, 1000, 1001, 4097, 30_000, 140_000) for m in (1, 2, 33, 900, 20_000)]
+    sizes += [((k, 3000), (j, 700)) for k in (1, 2, 5, 40) for j in {1, k}] + [((2, 60_000), (1, 5000)), ((30, 12_000), (30, 11)), ((3, 1, 500), (3, 4, 60)), ((1, 4, 900), (3, 4, 60))]
+    for one, two in sizes:
+        a, b = r.normal(size=one), r.normal(size=two)
+        for axes in (None, -1) if a.ndim > 1 else (None,):
+            if axes is None and a.ndim > 2:
+                continue
+            check(lambda: signal.fftconvolve(a, b, mode, axes))
+            check(lambda: signal.fftconvolve(b, a, mode, axes))
+            if a.shape[-1] > 900:
+                check(lambda: signal.oaconvolve(a, b, mode, axes))
+        if a.ndim == 2:
+            check(lambda: signal.fftconvolve(a.T, b.T, mode, 0))
+            check(lambda: signal.fftconvolve(a[:, ::-2], np.asfortranarray(b), mode, 1))
+            check(lambda: signal.fftconvolve(np.asfortranarray(a), b[:, ::3], mode, [1]))
+    a = r.normal(size=5000)
+    a[7] = np.nan
+    check(lambda: signal.fftconvolve(a, a[::-1], mode))
+    a[7] = 1e300
+    check(lambda: signal.fftconvolve(a, a, mode))
+    for x, y in ((a[7:900].astype("f4"), a[:7]), (a.astype(int), a), (a + 1j, a), (a, a[None])):
+        check(lambda: signal.fftconvolve(x, y, mode))
+    check(lambda: (signal.correlate(a[8:], a[8:900], mode), signal.convolve(a[8:], a[8:900], mode, "fft")))
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 8, 77, 90, 1000, 1024, 9999, 10_000, 12_000, 20_000, 65_536, 90_000, 131_072, 150_000, 1_000_003 // 8])
+def test_analytic_signals(n):
+    r = np.random.default_rng(69)
+    for x in (r.normal(size=n), r.normal(size=(2, n)), r.normal(size=(min(40, 1 + 400_000 // n), n)), np.zeros((3, n)), np.where(r.random(n) < 0.5, -0.0, 0.0)):
+        check(lambda: signal.hilbert(x))
+        if x.ndim == 2:
+            check(lambda: signal.hilbert(x.T, axis=0))
+            check(lambda: signal.hilbert(x[:, ::-1]))
+        check(lambda: signal.hilbert(x, n + 5))
+        check(lambda: signal.hilbert(x, max(1, n - n // 4)))
+    x = r.normal(size=n)
+    x[n // 2] = np.inf
+    check(lambda: signal.hilbert(x))
+
+
 @pytest.mark.parametrize("data", ["plain", "offset", "alike", "constant", "nan", "infinite", "huge", "tiny", "single", "ints", "fortran", "gaps", "zeros"])
 def test_moments(data):
     r = np.random.default_rng(66)
@@ -760,6 +880,279 @@ def test_warnings_point_to_the_caller():
                 f()
             seen.append([(str(w.message), w.filename, w.lineno) for w in told])
         assert seen[0] == seen[1] and seen[0]
+
+
+def test_powers_near_the_middle_of_two_numbers():
+    """Cubes and fourth powers of numbers with few digits, of whole ones and of
+    all sizes: exact, or close to where rounding turns."""
+    r = np.random.default_rng(73)
+    some = [np.arange(-600, 600) * 1.0, np.round(r.normal(size=60_000), 3), r.normal(size=300_000), np.exp(r.uniform(-300, 170, 60_000)) * r.choice([-1, 1], 60_000), 2.0 ** np.arange(-300, 250)]
+    some.append(np.concatenate([(1 + np.arange(20_000) * 2.0**-k) for k in (17, 26, 35, 52)]))
+    for x in some:
+        lines = np.repeat(x[:, None], 2, axis=1)  # a sum of two alike keeps every bit
+        for order in (3, 4, 5):
+            with np.errstate(all="ignore"):
+                expected = np.mean(lines ** np.asarray(order, float), axis=1)
+            right = np.isfinite(expected)
+            for y, axis in ((lines[right], 1), (lines[right].T.copy(), 0)):
+                found = turbosci.stats._own_moment(y, order, axis, np.zeros((len(expected[right]), 1) if axis else (1, len(expected[right]))))
+                assert found is None and not (np.abs(y) > 1).any() or found.tobytes() == expected[right].tobytes()
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 5, 300, 1000, 4097, 60_000, 700_001])
+def test_bootstrap(n):
+    r = np.random.default_rng(74)
+    x, y = r.normal(size=n), r.normal(size=2 * n + 1)
+    mean = lambda *samples, axis: sum(k * s.mean(axis=axis) for k, s in enumerate(samples, 1))
+    count = max(3, min(999, 400_000 // n))
+    for seed in (1, 2):
+
+        def run(*samples, bits=np.random.PCG64, method="percentile", **kwargs):
+            rng = np.random.Generator(bits(seed))
+            rng.integers(0, 9, seed, dtype=np.uint32)  # half of 64 bits is left, or not
+            made = stats.bootstrap(samples, mean, n_resamples=count, rng=rng, method=method, **kwargs)
+            return made.bootstrap_distribution, made.confidence_interval.low, made.standard_error, repr(rng.bit_generator.state), rng.random(3)
+
+        check(lambda: run(x))
+        check(lambda: run(x, y, batch=7))
+        check(lambda: run(x.astype("f4")))
+        check(lambda: run(np.arange(n), x[::-1]))
+        check(lambda: run(x, y[:n], paired=True))
+        check(lambda: run(np.stack([x, y[:n]]), axis=1))
+        for bits in (np.random.PCG64DXSM, np.random.MT19937, np.random.Philox):
+            check(lambda: run(x, bits=bits))
+        if n < 1500:
+            check(lambda: run(x, method="BCa"))
+    check(lambda: stats.bootstrap((x,), np.mean, n_resamples=5, method="percentile", rng=np.random.RandomState(3)).bootstrap_distribution)
+
+
+@pytest.mark.parametrize("n", [2, 3, 5, 17, 64, 65, 130, 400, 1100])
+@pytest.mark.parametrize("method", ["single", "complete", "average", "weighted", "ward", "centroid", "median"])
+def test_trees(method, n):
+    r = np.random.default_rng(75)
+    points = [r.normal(size=(n, 3)), r.integers(0, 4, (n, 2)) * 1.0, np.arange(n)[:, None] * 1.0, np.zeros((n, 1)), r.normal(size=(n, 2)) * 1e-170, r.normal(size=(n, 2)) * 1e153]
+    for x in points:
+        check(lambda: hierarchy.linkage(x, method))
+    pairs = distance.pdist(points[0], "cityblock")
+    check(lambda: hierarchy.linkage(pairs, method))
+    check(lambda: hierarchy.linkage(np.round(pairs), method))
+    every_other = r.random(len(pairs) * 2)[::2]
+    check(lambda: hierarchy.linkage(every_other, method))
+    check(lambda: hierarchy.linkage(pairs.astype("f4"), method, optimal_ordering=n < 200))
+    check(lambda: hierarchy.linkage(np.where(pairs > 3, np.nan, pairs), method))
+
+
+def _reused(made):
+    """A function that gives the same array each time."""
+
+    def f(t, y):
+        made[:] = -y * t + 1
+        return made
+
+    return f
+
+
+SYSTEMS = {
+    "tuple": lambda t, y: (y[1], -y[0]),
+    "list": lambda t, y: [y[1] * 1, float(-y[0])],
+    "ints": lambda t, y: (1, -2),
+    "large ints": lambda t, y: (1 << 60, 3),
+    "mixed": lambda t, y: (y[1], np.float32(0.3)),
+    "bools": lambda t, y: (True, y[0]),
+    "array": lambda t, y: np.array([y[1], -y[0]]),
+    "f4": lambda t, y: np.array([y[1], -y[0]], "f4"),
+    "same": lambda t, y: y,
+    "view": lambda t, y: np.stack([y, -y])[::-1, 0],
+    "matrix": lambda t, y: np.asmatrix(y * -1.0),
+    "one": lambda t, y: 1.5,
+    "one in a list": lambda t, y: [2.0],
+    "too many": lambda t, y: (1.0, 2.0, 3.0),
+    "text": lambda t, y: ("a", "b"),
+    "none": lambda t, y: None,
+    "overflow": lambda t, y: (y[0] * 1e200, y[1] ** 3),
+    "nan": lambda t, y: (y[0], np.nan if t > 0.5 else 1.0),
+    "error": lambda t, y: (y[0], 1 / (t < 0.5)),
+    "in place": lambda t, y: y.__imul__(0.5),
+    "time": lambda t, y: (np.sin(t), t),
+}
+
+
+@pytest.mark.parametrize("method", ["RK45", "RK23", "DOP853"])
+@pytest.mark.parametrize("name", SYSTEMS)
+def test_initial_value_problems(method, name):
+    f = SYSTEMS[name]
+    for span in ((0, 2), (3.0, 1.5), (0, 0)):
+        for kwargs in (
+            {},
+            {"t_eval": np.linspace(*span, 50), "rtol": 1e-7},
+            {"dense_output": True, "atol": [1e-3, 1e-9]},
+            {"max_step": 0.1, "first_step": 0.05 if span[0] != span[1] else None},
+            {"events": lambda t, y: y[0] - 0.3, "atol": 0},
+        ):
+            seen = []
+
+            def noted(t, y):
+                seen.append((type(t), float(t), type(y), y.dtype, y.shape, y.flags.owndata, y.flags.writeable, y.copy()))
+                if len(seen) == 3000:  # with NaN scipy goes on for ever
+                    raise EOFError
+                return f(t, y)
+
+            def run():
+                seen.clear()
+                try:
+                    made = integrate.solve_ivp(noted, span, [1, 0.5], method, **kwargs)
+                except EOFError:
+                    return [s[:7] for s in seen], *(s[7] for s in seen)
+                at = (made.sol(np.linspace(*span, 7)), made.sol(span[0]), made.sol([1, 2])) if made.sol else ()
+                events = (*made.t_events, *made.y_events) if made.t_events else ()
+                return made.t, made.y, made.nfev, made.status, made.message, [s[:7] for s in seen], *(s[7] for s in seen), *at, *events
+
+            check(run)
+
+
+@pytest.mark.parametrize("method", ["RK45", "RK23", "DOP853"])
+def test_steps_of_solvers(method):
+    kind = getattr(integrate, method)
+
+    def run(f, y0, end=1.0, change=lambda s: None, kind=kind, **kwargs):
+        solver, made = kind(f, 0, y0, end, **kwargs), []
+        change(solver)
+        while solver.status == "running" and len(made) < 200:
+            message = solver.step()
+            made += [solver.t, type(solver.t), solver.y, solver.f, solver.h_abs, type(solver.h_abs), solver.h_previous, solver.y_old, solver.nfev, solver.step_size, message, solver.K.copy()]
+        return tuple(made)
+
+    for n in (1, 2, 3, 4, 7, 8, 33, 300, 5000):
+        y0 = np.linspace(-1, 1, n)
+        check(lambda: run(lambda t, y: np.cos(y) - t, y0))
+        check(lambda: run(lambda t, y: (np.cos(y) - t).tolist(), y0, rtol=1e-6))
+        check(lambda: run(_reused(np.empty(n)), y0, 4.0))
+        check(lambda: run(lambda t, y: np.cos(y) - t, y0, vectorized=True))
+    check(lambda: run(lambda t, y: 1j * y, [1 + 0j, 2]))
+    check(lambda: run(lambda t, y: y * y, [1.0, 3], 2.0))
+    check(lambda: run(lambda t, y: -y, np.linspace(0, 1, 8)[::2]))
+    check(lambda: run(lambda t, y: (y[1], -y[0]), [1.0, 0], change=lambda s: setattr(s, "fun", lambda t, y: y * 2.0)))
+    check(lambda: run(lambda t, y: (y[1], -y[0]), [1.0, 0], change=lambda s: setattr(s, "h_abs", 1e-3)))
+    check(lambda: run(lambda t, y: (y[1], -y[0]), [1.0, 0], change=lambda s: setattr(s, "K", s.K.copy())))
+
+    class Strict(kind):
+        def _estimate_error_norm(self, K, h, scale):
+            return super()._estimate_error_norm(K, h, scale) * 2
+
+    check(lambda: run(lambda t, y: (y[1], -y[0]), [1.0, 0], kind=Strict))
+
+
+def test_solvers_are_let_go():
+    turbosci.install()
+    solver = integrate.RK45(lambda t, y: (y[1], -y[0]), 0, [1.0, 0], 1)
+    solver.step()
+    left = weakref.ref(solver)
+    del solver
+    gc.collect()
+    assert left() is None
+
+
+@pytest.mark.parametrize("n", [0, 1, 2, 3, 5, 65, 66, 67, 130, 1000, 100_003])
+def test_peaks(n):
+    r = np.random.default_rng(78)
+    level = np.repeat(r.integers(0, 3, n), 3)[:n]
+    holes = r.normal(size=n)
+    holes[::7] = np.nan
+    holes[3::11] = np.inf
+    for x in (r.normal(size=n), r.integers(0, 4, n), level, level.astype("f4"), np.zeros(n), np.arange(n), holes, r.normal(size=2 * n)[::2], np.minimum(np.sin(np.arange(n) / 20), 0.8)):
+        check(lambda: signal._peak_finding._local_maxima_1d(np.asarray(x, "f8")))
+        for kwargs in ({}, {"height": 0.5, "distance": 5}, {"plateau_size": 2}, {"prominence": 1, "width": 2} if n < 2000 else {}, {"threshold": 0.1}):
+            check(lambda: (lambda found: (found[0], *found[1], *found[1].values()))(signal.find_peaks(x, **kwargs)))
+
+
+def _curve(t, a, b, c, d):
+    return a * np.exp(-b * t) * np.cos(c * t) + d
+
+
+def _peak(t, a, b, c):
+    return a * np.exp(-(((t - b) / c) ** 2))
+
+
+@pytest.mark.parametrize("n", [4, 5, 30, 199, 201, 600, 5000, 40_000])
+def test_curve_fit(n):
+    r = np.random.default_rng(76)
+    t = np.linspace(0, 10, n)
+    for noise in (0, 1e-9, 0.1):
+        y = _curve(t, 2.5, 0.3, 4.0, 0.5) + r.normal(0, 1, n) * noise
+        for p0 in ([2, 0.2, 3.9, 0], [1, 1, 1, 1], [0, 0, 0, 0]):
+            check(lambda: optimize.curve_fit(_curve, t, y, p0=p0, full_output=True, maxfev=300)[:2])
+        check(lambda: optimize.curve_fit(_curve, t, y, p0=[2, 0.2, 3.9, 0], sigma=1 + t, ftol=1e-12))
+        for p0 in ([1, 5, 1], [1, 5.0, 0.01], [1e-30, 5, 1], [1e200, 5, 1], [1, 5, 0], [1, 50, 0.1]):
+            y = _peak(t, 3, 4.7, 0.8) + r.normal(0, 1, n) * noise
+            check(lambda: optimize.curve_fit(_peak, t, y, p0=p0))
+    check(lambda: optimize.curve_fit(lambda t, a: a * t, t, t * 2))
+    check(lambda: optimize.curve_fit(lambda t, a, b: a * t + b * t, t, t * 2 + 1))
+
+
+@pytest.mark.parametrize("m, n", [(3, 3), (40, 7), (40, 8), (250, 7), (900, 8), (900, 9), (3000, 17), (20_000, 20)])
+def test_least_squares(m, n):
+    r = np.random.default_rng(77)
+    a, b, start = r.normal(size=(m, n)), r.normal(size=m), r.normal(size=n)
+    a[:, n // 2] *= 1e-12
+    uneven = a.copy()
+    uneven[:, 1] = uneven[:, 0] + uneven[:, 1] * 1e-9
+    room = np.empty(m)
+
+    def reused(x):
+        np.subtract(np.sin(a @ x), b, out=room)
+        return room
+
+    for f, args in (
+        (lambda x: a @ x - b, ()),
+        (lambda x: np.tanh(a @ x) - b, ()),
+        (lambda x, c, d: uneven @ x * c - b * d, (2, 1.5)),
+        (lambda x: (a @ x - b).tolist(), ()),
+        (lambda x: (a @ x - b).astype("f4"), ()),
+        (lambda x: np.zeros(m) + x[0], ()),
+        (lambda x: a @ x * 1e160, ()),
+        (lambda x: a @ x * 1e-170, ()),
+        (lambda x: np.where(x[0] < start[0], np.nan, a @ x), ()),
+        (lambda x: np.log(a @ x), ()),
+        (reused, ()),
+    ):
+        seen = []
+
+        def noted(x, *args):
+            seen.append(x.copy())
+            return f(x, *args)
+
+        def run():
+            seen.clear()
+            x, cov, info, message, code = optimize.leastsq(noted, start, args, full_output=True)
+            return x, cov, info["fvec"], info["nfev"], info["fjac"], info["ipvt"], info["qtf"], message, code, *seen
+
+        check(run)
+        check(lambda: optimize.leastsq(f, start, args, maxfev=n + 3, epsfcn=1e-9, factor=0.5))
+        check(lambda: optimize.leastsq(f, start, args, diag=np.arange(1.0, n + 1)))
+
+
+def test_least_squares_errors():
+    t = np.arange(50.0)
+    calls = []
+
+    def changing(x):
+        calls.append(1)
+        return t[: 50 - (len(calls) > 4)] * x[0]
+
+    def failing(x):
+        calls.append(1)
+        return t * x[0] if len(calls) < 6 else 1 / 0
+
+    def deep(x):
+        calls.append(1)
+        return t * x[0] if len(calls) < 6 else (t * x[0])[:, None]
+
+    for f in (changing, failing, deep, lambda x: (t * x[0])[:, None], lambda x: 1.0, lambda x: "text", lambda x: None):
+        for start in (1.0, [1.0], [1.0, 2.0], [], np.array([1, 2])):
+            check(lambda: (calls.clear(), optimize.leastsq(f, start))[1])
+    check(lambda: optimize.leastsq(lambda x: t * x[0], 1.0, ftol=-1.0))
+    check(lambda: optimize.leastsq(lambda x: t * x[0] - 3, 1.0, maxfev=1))
+    check(lambda: optimize.leastsq(lambda x: t * x[0] - 3, 1.0, Dfun=lambda x: t[:, None]))
 
 
 def _kde(d, n=700, **kwargs):
@@ -939,7 +1332,7 @@ def test_own_grid(d):
 def test_own_loops_are_trusted_or_left(monkeypatch):
     """What runs where a compiler made scipy round in another way."""
     monkeypatch.setattr(turbosci._common, "trusted", lambda name, same, *when: False)
-    for module in (turbosci.distance, turbosci.image, turbosci.interpolate, turbosci.segments, turbosci.signal, turbosci.stats):
+    for module in (turbosci.cluster, turbosci.distance, turbosci.image, turbosci.interpolate, turbosci.regions, turbosci.segments, turbosci.signal, turbosci.stats):
         monkeypatch.setattr(module, "trusted", lambda name, same, *when: False)
     for metric in turbosci.distance.OWN:
         check(lambda: (distance.pdist(P, metric), distance.cdist(A, B, metric)))

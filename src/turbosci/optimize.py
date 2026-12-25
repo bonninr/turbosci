@@ -1,11 +1,14 @@
 """Least squares: what MINPACK does around the function of the user."""
 from __future__ import annotations
 
+import math
+
 import numpy as np
+import scipy.optimize
 import scipy.optimize._minpack_py as _minpack_py
 
 from . import _core
-from ._common import Module, put, trusted
+from ._common import Module, patch, put, trusted
 
 _NUMBERS = (int, float)
 
@@ -53,5 +56,56 @@ class _Minpack(Module):
         return True
 
 
+def _assigned(cost, maximize):
+    """Rows and columns, or None."""
+    turned = cost.shape[1] < cost.shape[0]
+    cost = np.ascontiguousarray(cost.T if turned else cost, dtype=np.float64)
+    column = np.empty(len(cost), np.int64)
+    if not _core.assign(-cost if maximize else cost, column):
+        return None
+    if turned:
+        order = np.argsort(column, kind="stable")
+        return column[order], order
+    return np.arange(len(cost)), column
+
+
+def _linear_sum_assignment(original):
+    def agrees():
+        r = np.random.default_rng(0)
+        for shape in ((40, 40), (23, 61), (50, 31)):
+            for cost in (r.random(shape), r.integers(0, 6, shape) * 1.0):
+                for maximize in (False, True):
+                    if any(a.tobytes() != b.tobytes() for a, b in zip(original(cost, maximize), _assigned(cost, maximize), strict=True)):
+                        return False
+        return True
+
+    def wrapper(cost_matrix, maximize=False):
+        if type(cost_matrix) is np.ndarray and cost_matrix.ndim == 2 and cost_matrix.dtype.kind in "iuf" and cost_matrix.itemsize <= 8 and min(cost_matrix.shape) >= 8:
+            if type(maximize) is bool and trusted("assignment", agrees, cost_matrix.size, 1 << 12):
+                found = _assigned(cost_matrix, maximize)
+                if found is not None:
+                    return found
+        return original(cost_matrix, maximize)
+
+    return wrapper
+
+
+def _rosen(original):
+    def agrees():
+        r = np.random.default_rng(0)
+        return all(original(x) == _core.rosen(x) for x in (r.normal(size=n) for n in (2, 5, 9, 20, 300)))
+
+    def wrapper(x):
+        if type(x) is np.ndarray and x.ndim == 1 and trusted("rosen", agrees):
+            found = _core.rosen(x)
+            if math.isfinite(found):
+                return np.float64(found)
+        return original(x)
+
+    return wrapper
+
+
 def install():
+    patch(scipy.optimize, "linear_sum_assignment", _linear_sum_assignment)
+    patch(scipy.optimize, "rosen", _rosen)
     put(_minpack_py, "_minpack", _Minpack(_minpack_py._minpack))

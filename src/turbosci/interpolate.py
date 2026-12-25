@@ -9,12 +9,13 @@ import scipy.interpolate
 import scipy.interpolate._bsplines as _bsplines
 import scipy.linalg.cython_lapack as _lapack
 import scipy.spatial
+import scipy.spatial._qhull as _qhull
 from scipy.interpolate import BSpline, interp1d
 from scipy.optimize import minimize_scalar
 from turbonum import split, threads
 
 from . import _core, distance
-from ._common import MIN_ITEMS, patch, plain, put, trusted
+from ._common import MIN_ITEMS, patch, plain, put, spread, trusted
 
 MIN_QUERIES = 1 << 12
 MIN_LOOKUPS = 1 << 13
@@ -23,6 +24,7 @@ MOST_AXES = 6
 # Points to be found in a triangulation, and its axes.
 MIN_PLACES = 1 << 9
 MOST_MESH_AXES = 8
+MIN_SIMPLICES = 1 << 10
 _EPS = float(np.finfo(np.float64).eps)
 
 
@@ -204,6 +206,75 @@ def _linear_nd(original):
     return wrapper
 
 
+def _transforms(original):
+    """Each simplex for itself."""
+
+    def wrapper(points, simplices, eps):
+        if len(simplices) < MIN_SIMPLICES or points.shape[1] > MOST_MESH_AXES:
+            return original(points, simplices, eps)
+        made = np.empty((len(simplices), points.shape[1] + 1, points.shape[1]))
+
+        def job(lo, hi):
+            made[lo:hi] = original(points, simplices[lo:hi], eps)
+
+        return original(points, simplices, eps) if spread(job, len(simplices), 1 << 8, len(simplices) // MIN_SIMPLICES * 2) is None else made
+
+    return wrapper
+
+
+# scipy's names of the kernels that are functions of the distance, in the
+# order of those in rbf.cpp.
+_KERNELS = "linear", "thin_plate_spline", "cubic", "quintic", "multiquadric", "inverse_multiquadric", "inverse_quadratic", "gaussian"
+
+
+def _nearby(self, x):
+    """The function through the nearest points of each place, or None."""
+    dims, sides, n = x.shape[1], self.d.shape[1], self.neighbors + len(self.powers)
+    if len(x) * n > 1 << 25:
+        return None
+    _, members = self._tree.query(x, self.neighbors)
+    members, group = np.unique(np.sort(members.reshape(len(x), -1), axis=1), return_inverse=True, axis=0)
+    group = group.reshape(-1)
+    counts, order = np.bincount(group, minlength=len(members)), np.argsort(group, kind="stable")
+    if counts.max() * n >= 1_000_000:  # scipy takes the places in parts
+        return None
+    start = np.concatenate([[0], np.cumsum(counts)])
+    vectors, solved = np.empty((len(x), n)), np.empty((len(members), sides, n))
+    if not _core.rbf_systems(x, self.y, self.d, self.smoothing, _KERNELS.index(self.kernel), float(self.epsilon), self.powers, members, start, order, _lapack.__pyx_capi__["dsysv"], vectors, solved):
+        return None
+    made = np.empty((len(x), sides))
+    alone = counts == 1 if sides == 1 else np.zeros(len(counts), bool)
+    if alone.any():
+        at = start[:-1][alone]
+        made[order[at]] = (vectors[at][:, None, :] @ solved[alone].reshape(-1, n, 1))[:, 0]
+    for g in np.flatnonzero(~alone).tolist():
+        lo, hi = start[g], start[g + 1]
+        made[order[lo:hi]] = vectors[lo:hi] @ solved[g].T
+    return made.view(self.d_dtype).reshape((len(x), *self.d_shape))
+
+
+def _radial(original):
+    def agrees(kernel):
+        r = np.random.default_rng(0)
+        for dims, sides in ((2, ()), (3, (2,))):
+            points, places = r.random((70, dims)) * 5, r.random((40, dims)) * 5
+            places = np.concatenate([places, places[:9] + 1e-9])
+            line = scipy.interpolate.RBFInterpolator(points, r.normal(size=(70, *sides)), neighbors=17, kernel=kernel, epsilon=0.7, smoothing=0.01, degree=2)
+            if original(line, places).tobytes() != _nearby(line, places).tobytes():
+                return False
+        return True
+
+    def wrapper(self, x):
+        if self.neighbors is not None and type(x) is np.ndarray and x.dtype == np.float64 and x.ndim == 2 and len(x) >= 16 and x.shape[1] == self.y.shape[1] <= 3 and type(self.y) is np.ndarray:
+            if self.kernel in _KERNELS and np.isfinite(x).all() and trusted(f"radial {self.kernel}", lambda: agrees(self.kernel)):
+                found = _nearby(self, np.ascontiguousarray(x))
+                if found is not None:
+                    return found
+        return original(self, x)
+
+    return wrapper
+
+
 class _Undone(Exception):
     """scipy is to do the work."""
 
@@ -273,6 +344,8 @@ def install():
     put(scipy.interpolate, "make_smoothing_spline", _bsplines.make_smoothing_spline)
     patch(scipy.spatial.Delaunay, "find_simplex", _find_simplex)
     patch(scipy.interpolate.LinearNDInterpolator, "_evaluate_double", _linear_nd)
+    patch(_qhull, "_get_barycentric_transforms", _transforms)
+    patch(scipy.interpolate.RBFInterpolator, "__call__", _radial)
     patch(interp1d, "_evaluate", _evaluate)
     patch(scipy.interpolate.RegularGridInterpolator, "__call__", _grid)
     patch(scipy.interpolate.NearestNDInterpolator, "__call__", _nearest)

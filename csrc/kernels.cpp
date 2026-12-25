@@ -571,6 +571,10 @@ PYBIND11_MODULE(_core, m) {
   turbosci::add_graph(m);
   turbosci::add_mesh(m);
   turbosci::add_pairs(m);
+  turbosci::add_studentized(m);
+  turbosci::add_assign(m);
+  turbosci::add_rbf(m);
+  turbosci::add_exponents(m);
   turbosci::add_lines(m);
   turbosci::add_steps(m);
   turbosci::add_near(m);

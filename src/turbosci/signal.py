@@ -27,6 +27,7 @@ MIN_OWN_FFT = 1 << 14
 # Numbers worth the comparison before the first use of the transforms.
 WORTH = 1 << 16
 MIN_LINE = 1 << 10
+MIN_COSINES = 1 << 15
 MIN_LINES = 1 << 10
 
 
@@ -559,6 +560,33 @@ def _hilbert(original):
     return wrapper
 
 
+def _cosines(original):
+    """Cosine and sine transforms over several axes: scipy's own threads."""
+
+    def agrees():
+        r = np.random.default_rng(0)
+        for shape, axes in (((37, 60), None), ((37, 8), None), ((9, 5, 8, 11), (2, 3)), ((33, 121), (0,)), ((3, 254), (0, 1))):
+            x = r.normal(size=shape)
+            for kind in (1, 2, 3, 4):
+                for y in (x, x.astype("f")):
+                    one, more = (original(y, kind, axes=axes, workers=workers) for workers in (1, 5))
+                    if one.tobytes() != more.tobytes():
+                        return False
+        return True
+
+    def wrapper(x, type=2, s=None, axes=None, norm=None, overwrite_x=False, workers=None, orthogonalize=None):
+        if workers is None and plain(x) and x.dtype.char in "fd" and x.ndim > 1 and x.size >= MIN_COSINES and _fft_helper.get_workers() == 1 and not split.in_worker():
+            most = min(threads(), _workers(), x.size // MIN_COSINES * 2)
+            if most > 1 and trusted(f"{original.__name__} {_workers()}", agrees, x.size, WORTH):
+                try:
+                    return original(x, type, s, axes, norm, False, most, orthogonalize)
+                except RuntimeError:  # no threads to be had
+                    pass
+        return original(x, type, s, axes, norm, overwrite_x, workers, orthogonalize)
+
+    return wrapper
+
+
 def _maxima(original):
     def wrapper(x):
         found = _core.local_maxima(x) if type(x) is np.ndarray else None
@@ -588,3 +616,5 @@ def install():
     patch(_upfirdn, "_apply", _upfirdn_apply)
     put(_signaltools, "_sigtools", _Sigtools(_signaltools._sigtools))
     put(_fft, "pfft", _Fft(_fft.pfft))
+    for name in ("dctn", "idctn", "dstn", "idstn"):
+        patch(_duccfft, name, _cosines)

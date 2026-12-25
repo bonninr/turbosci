@@ -13,7 +13,7 @@ from __future__ import annotations
 import turbonum
 from turbonum import set_threads, split, threads
 
-from . import cluster, distance, image, interpolate, ode, optimize, regions, segments, signal, sparse, special, stats
+from . import cluster, distance, distributions, image, interpolate, ode, optimize, regions, segments, signal, sparse, special, stats
 from ._common import undo as _undo
 from .distance import METRICS
 from .special import SPECIAL
@@ -40,7 +40,7 @@ def install() -> None:
         turbonum.install()
         _undo.append(turbonum.uninstall)
     try:
-        for module in (special, image, regions, cluster, distance, signal, segments, stats, interpolate, ode, optimize, sparse):
+        for module in (special, image, regions, cluster, distance, signal, segments, stats, distributions, interpolate, ode, optimize, sparse):
             module.install()
     except BaseException:
         uninstall()

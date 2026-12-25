@@ -22,5 +22,9 @@ void add_sparse(py::module_& m);
 void add_graph(py::module_& m);
 void add_mesh(py::module_& m);
 void add_pairs(py::module_& m);
+void add_studentized(py::module_& m);
+void add_assign(py::module_& m);
+void add_rbf(py::module_& m);
+void add_exponents(py::module_& m);
 
 }  // namespace turbosci

@@ -9,8 +9,10 @@ import scipy.stats._stats_py as _stats_py
 from . import _core
 from ._common import patch, spread, trusted
 
-# Places worth threads, and those of a part.
-MIN_PLACES = 1 << 15
+# Places worth threads, for functions that take long and for quick ones, and
+# those of a part.
+MIN_PLACES = 3 << 16
+MIN_QUICK_PLACES = 1 << 20
 STEP = 1 << 11
 # More of them only wait for each other between the steps of a function.
 MOST_THREADS = 6
@@ -19,19 +21,18 @@ MOST_FREEDOM = 100000
 # What is a number here.
 _NUMBERS = (int, float, np.integer, np.floating)
 
-# Distributions whose functions take each place for itself.
-_KINDS = {
-    type(getattr(scipy.stats, name))
-    for name in (
-        "beta cauchy chi chi2 expon exponweib f gamma gumbel_l gumbel_r halfnorm invgamma laplace logistic lognorm "
-        "maxwell norm pareto rayleigh t triang uniform weibull_max weibull_min"
-    ).split()
-}
+# Distributions whose functions take each place for itself, and gain by it.
+# Those made of gammainc and the like have their threads in there already.
+_LONG = {type(scipy.stats.t)}
+_QUICK = {type(getattr(scipy.stats, name)) for name in ("expon", "gumbel_l", "halfnorm", "norm", "triang")}
 
 
 def _over_places(original):
+    quick = original.__name__ not in ("logcdf", "logsf")
+
     def wrapper(self, x, *args, **kwds):
-        if type(x) is np.ndarray and x.size >= MIN_PLACES and x.dtype == np.float64 and x.dtype.isnative and x.flags.c_contiguous and type(self) in _KINDS:
+        worth = type(x) is np.ndarray and (type(self) in _LONG and x.size >= MIN_PLACES or quick and type(self) in _QUICK and x.size >= MIN_QUICK_PLACES)
+        if worth and x.dtype == np.float64 and x.dtype.isnative and x.flags.c_contiguous:
             if all(isinstance(v, _NUMBERS) for v in (*args, *kwds.values())) and np.geterr()["under"] == "ignore":
                 places, made = x.reshape(-1), np.empty(x.size)
 
@@ -43,7 +44,7 @@ def _over_places(original):
                         raise TypeError("another type")
                     made[lo:hi] = part
 
-                if spread(job, x.size, STEP, min(MOST_THREADS, x.size // MIN_PLACES), parts=1) is not None:
+                if spread(job, x.size, STEP, MOST_THREADS, parts=1) is not None:
                     return made.reshape(x.shape)
         return original(self, x, *args, **kwds)
 

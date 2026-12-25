@@ -23,13 +23,13 @@ Status: draft. Tested on Linux x64 with Python 3.13 and scipy 1.18. Needs turbon
 - **Sparse matrices**: products with vectors and matrices, sums, differences, transposes and conversions; `svds` and `cg` of matrices of `float64`.
 - **Graphs**: `connected_components` and `dijkstra` for directed graphs, of sparse matrices.
 - **Assignments**: `linear_sum_assignment`.
-- **Signals**: `lfilter`, `filtfilt`, `sosfilt`, `sosfiltfilt`, `upfirdn`, `resample_poly` and `decimate` over channels; `lfilter` of one long line without feedback; `find_peaks`, `medfilt`, `medfilt2d` and `savgol_filter`.
+- **Signals**: `lfilter`, `filtfilt`, `sosfilt`, `sosfiltfilt`, `upfirdn`, `resample_poly` and `decimate` over channels; `lfilter` of one long line without feedback (`a` a single number); `find_peaks`, `medfilt`, `medfilt2d` and `savgol_filter`.
 - **Periodograms**: `lombscargle`.
 - **Fourier transforms**: `fft`, `ifft`, `rfft`, `irfft`, `hfft`, `ihfft` and their versions over several axes, of single long signals, a few channels or many, `hilbert` and `fftconvolve`; `dctn`, `idctn`, `dstn` and `idstn` when `workers` is not given.
 - **Spectra**: `welch`, `csd`, `coherence`, `spectrogram`, `stft` and `ShortTimeFFT` of real signals.
 - **Moments**: `skew`, `kurtosis` and `moment` along an axis.
 - **Statistics**: `rankdata`, `mannwhitneyu`, `wilcoxon` and `kruskal` over rows; `gaussian_kde`, its logarithm in one and two dimensions; the resampling of `bootstrap`; the p-values of `ks_2samp` and `kstest` for large samples; `tukey_hsd` and `studentized_range`; `pearsonr`, `linregress`, `kruskal` and `f_oneway` of single lines.
-- **Distributions**: `pdf`, `cdf`, `sf` and their logarithms at many places, for 24 distributions.
+- **Distributions**: `pdf`, `cdf`, `sf` and their logarithms of `t` from 200,000 places on; `pdf`, `logpdf`, `cdf` and `sf` of `norm`, `expon`, `halfnorm`, `gumbel_l` and `triang` from a million on.
 - **Sums of exponentials**: `logsumexp` and `softmax`.
 - **Areas**: `simpson` of a line of samples.
 - **Minimizers**: `differential_evolution` with the strategy `best1bin`, apart from the function itself, and `rosen`.

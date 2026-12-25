@@ -256,7 +256,7 @@ def test_pearson(n):
     check(lambda: run(x, y, axis=1))
 
 
-@pytest.mark.parametrize("name, args", [("norm", ()), ("t", (7,)), ("gamma", (2.0,)), ("beta", (2, 5)), ("expon", ()), ("lognorm", (0.9,)), ("weibull_min", (1.7,)), ("chi2", (4,)), ("f", (3, 9)), ("genextreme", (0.1,))])
+@pytest.mark.parametrize("name, args", [("norm", ()), ("t", (7,)), ("gamma", (2.0,)), ("beta", (2, 5)), ("expon", ()), ("lognorm", (0.9,)), ("weibull_min", (1.7,)), ("chi2", (4,)), ("f", (3, 9)), ("genextreme", (0.1,)), ("gumbel_l", ()), ("halfnorm", ()), ("triang", (0.4,))])
 def test_distributions(name, args):
     d = getattr(stats, name)
     x = np.linspace(-3, 12, 5003)

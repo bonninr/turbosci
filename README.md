@@ -195,7 +195,7 @@ The parts:
 - **Large results** are written past the caches.
 - **Threads** take the next part when they are done with one, so that a late thread does not hold up the others.
 
-On tiny inputs the checks take 0.5 to 5 µs per call; `welch` of 100 numbers takes 17 µs more than in scipy and `csd` of 2,000 numbers 78 µs more.
+On tiny inputs the checks take 0.2 to 13 µs per call; `cg` of 300 unknowns takes 33 µs more than in scipy and `svds` 0.1 to 0.2 ms more; `welch` of 100 numbers takes 17 µs more than in scipy and `csd` of 2,000 numbers 78 µs more.
 
 What goes to scipy as it is:
 

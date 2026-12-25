@@ -18,15 +18,25 @@ Status: draft. Tested on Linux x64 with Python 3.13 and scipy 1.18. Needs turbon
 - **Regions**: `label`, `find_objects`, `sum_labels`, `mean` and `center_of_mass`.
 - **Distances**: `cdist` and `pdist` with the metrics in `turbosci.METRICS`.
 - **Clusters**: `linkage` with the methods single, complete, average, weighted and ward.
-- **Neighbours**: `query` and `query_ball_point` of `KDTree` and `cKDTree`, in the plane and in space from a grid of cells, elsewhere on all cores when `workers` is not given.
-- **Signals**: `lfilter`, `filtfilt`, `sosfilt`, `sosfiltfilt`, `upfirdn`, `resample_poly` and `decimate` over channels; `find_peaks`, `medfilt`, `medfilt2d` and `savgol_filter`.
-- **Fourier transforms**: `fft`, `ifft`, `rfft`, `irfft`, `hfft`, `ihfft` and their versions over several axes, of single long signals, a few channels or many, `hilbert` and `fftconvolve`.
+- **Neighbours**: `query`, `query_ball_point`, `count_neighbors` and `query_pairs` of `KDTree` and `cKDTree`, in the plane and in space from a grid of cells, elsewhere on all cores when `workers` is not given.
+- **Triangulations**: `Delaunay.find_simplex`, the transforms of its simplices, `LinearNDInterpolator` and `griddata`.
+- **Sparse matrices**: products with vectors and matrices, sums, differences, transposes and conversions; `svds` and `cg` of matrices of `float64`.
+- **Graphs**: `connected_components` and `dijkstra` for directed graphs, of sparse matrices.
+- **Assignments**: `linear_sum_assignment`.
+- **Signals**: `lfilter`, `filtfilt`, `sosfilt`, `sosfiltfilt`, `upfirdn`, `resample_poly` and `decimate` over channels; `lfilter` of one long line without feedback; `find_peaks`, `medfilt`, `medfilt2d` and `savgol_filter`.
+- **Periodograms**: `lombscargle`.
+- **Fourier transforms**: `fft`, `ifft`, `rfft`, `irfft`, `hfft`, `ihfft` and their versions over several axes, of single long signals, a few channels or many, `hilbert` and `fftconvolve`; `dctn`, `idctn`, `dstn` and `idstn` when `workers` is not given.
 - **Spectra**: `welch`, `csd`, `coherence`, `spectrogram`, `stft` and `ShortTimeFFT` of real signals.
 - **Moments**: `skew`, `kurtosis` and `moment` along an axis.
-- **Statistics**: `rankdata`, `mannwhitneyu`, `wilcoxon` and `kruskal` over rows; `gaussian_kde`, its logarithm in one and two dimensions; the resampling of `bootstrap`; the p-values of `ks_2samp` and `kstest` for large samples.
+- **Statistics**: `rankdata`, `mannwhitneyu`, `wilcoxon` and `kruskal` over rows; `gaussian_kde`, its logarithm in one and two dimensions; the resampling of `bootstrap`; the p-values of `ks_2samp` and `kstest` for large samples; `tukey_hsd` and `studentized_range`; `pearsonr`, `linregress`, `kruskal` and `f_oneway` of single lines.
+- **Distributions**: `pdf`, `cdf`, `sf` and their logarithms at many places, for 24 distributions.
+- **Sums of exponentials**: `logsumexp` and `softmax`.
+- **Areas**: `simpson` of a line of samples.
+- **Minimizers**: `differential_evolution` with the strategy `best1bin`, apart from the function itself, and `rosen`.
 - **Differential equations**: `solve_ivp` with `RK45`, `RK23` and `DOP853`, apart from the function itself.
 - **Fits**: `curve_fit` and `leastsq` without bounds or derivatives, apart from the function itself.
-- **Interpolators**: linear `interp1d`, `NearestNDInterpolator`, and linear `RegularGridInterpolator` from three dimensions on.
+- **Interpolators**: linear `interp1d`, `NearestNDInterpolator`, linear `RegularGridInterpolator` from three dimensions on, and `RBFInterpolator` with `neighbors`.
+- **Splines**: `make_smoothing_spline`.
 
 Speed-up over scipy 1.18.1 on an AMD Ryzen 9 5900X (12 cores, 24 threads, AVX2), milliseconds, median of 3 rounds of the cases in `bench/bench.py`:
 
@@ -123,7 +133,8 @@ scipy's own code computes many of the values; each thread gets a part of the inp
 - `lfilter` along the last axis, `sosfilt`, `upfirdn`, and ranks with their sums;
 - labels, distances to the background, clusters, least squares and the draws of `bootstrap`;
 - eight special functions, for processors with AVX2 and FMA and glibc 2.29 or later;
-- nearest neighbours and neighbours within a distance for points on two or three axes.
+- nearest neighbours and neighbours within a distance for points on two or three axes; pairs of points within a distance on up to eight axes;
+- sparse matrices, graphs, assignments, walks through triangulations, smoothing splines and the integrals of the studentized range.
 
 Each of these loops is compared with scipy before its first use. Where a compiler made scipy round in another way, scipy's code runs instead. On macOS with Intel processors, the sign bit of a NaN may differ from scipy's; the numbers are the same. `NOTICE` names the works whose formulas the loops follow.
 
@@ -134,6 +145,9 @@ The parts:
 - **Fourier transforms**: in double precision, lengths with no factor above 11 (5 for some real ones) have loops here that work on two or four lines at once; a line of more than 10,000 numbers is worked on as a table, whose rows and columns are shared among the threads. Everything else goes to scipy, with the lines shared in multiples of 16, which keeps the groups that share a vector register. `fftconvolve`, `hilbert` and `irfft` take a few hundred rows at a time through all of their steps, so that spectra stay in the cache.
 - **Clusters**: the distances are a full matrix, so that those of one cluster are in a row; the rows of others learn of a new cluster when they are read next. This takes twice the memory of the distances.
 - **Differential equations**: numpy still does the sums over the stages; the steps around them and around the function run without the interpreter.
+- **Triangulations**: where a walk from simplex to simplex ends may depend on where it began. Each thread starts with a guess; the start of its part is walked again from where the part before ended, until both walks meet.
+- **Studentized range**: the points of the outer integral are worked out side by side, for all values asked for at once.
+- **Smoothing splines**: the bands of all matrices are kept from one candidate to the next. LAPACK, called from scipy's own library, solves the systems.
 - **Fits**: sums over all equations are taken for several columns of the Jacobian at once.
 - **Rank tests**: sums of ranks are whole or half numbers, exact in any order.
 - **Filters along one axis** are split along another, so running sums start where scipy starts them.
@@ -147,6 +161,8 @@ On tiny inputs the checks take 0.5 to 5 µs per call; `welch` of 100 numbers tak
 What goes to scipy as it is:
 
 - the logarithm of `gaussian_kde` from three dimensions on: its triangular solve gives other last bits for other point counts;
+- LAPACK's work on dense matrices, SuperLU, ARPACK, HiGHS and Qhull;
+- sparse matrices of other types than `float64`, for most operations; strong components, and `dijkstra` with predecessors;
 - `mahalanobis` and `seuclidean`: their parameters come from all rows;
 - special functions while a thread asks for warnings or errors with `special.errstate`, which scipy keeps per thread;
 - a call in which a part raises or warns: it runs again in one piece.

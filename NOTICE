@@ -19,6 +19,21 @@ the formulas, the coefficients and the order of the sums of these works:
   distances of joined clusters and the numbers they get.
   Copyright (C) Damian Eads, 2007-2008
 - scipy.integrate (csrc/ode.cpp): the steps of explicit Runge-Kutta methods.
+- QUADPACK (csrc/studentized.cpp), by Robert Piessens, Elise de Doncker-Kapenga,
+  Christoph Ueberhuber and David Kahaner, in the version of scipy.integrate: the
+  steps of QAGI and the epsilon algorithm; and scipy.stats' integrands of the
+  studentized range.
+- scipy.spatial.cKDTree (csrc/pairs.cpp): the way through two trees and the
+  bounds of their nodes.
+  Copyright Anne M. Archibald 2008, with contributions by Patrick Varilly and
+  Sturla Molden
+- scipy.spatial.Delaunay (csrc/mesh.cpp): the walk from simplex to simplex.
+  Copyright (C) Pauli Virtanen, 2010
+- scipy.optimize (csrc/assign.cpp): which of equally near columns is taken, after
+  D. F. Crouse, by PM Larsen.
+- scipy.sparse (csrc/sparse.cpp): the order of the numbers in results.
+- scipy.interpolate (csrc/smooth.cpp, csrc/rbf.cpp): the bands of the matrices of
+  make_smoothing_spline and the systems of RBFInterpolator.
 - MINPACK (csrc/fit.cpp), by Jorge More, Burton Garbow and Kenneth Hillstrom,
   in the version of scipy.optimize: the steps of lmdif and the order of its sums.
   This product includes software developed by the University of Chicago, as

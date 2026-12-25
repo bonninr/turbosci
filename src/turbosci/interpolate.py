@@ -15,7 +15,7 @@ from scipy.optimize import minimize_scalar
 from turbonum import split, threads
 
 from . import _core, distance
-from ._common import MIN_ITEMS, patch, plain, put, spread, trusted
+from ._common import MIN_ITEMS, patch, plain, put, trusted
 
 MIN_QUERIES = 1 << 12
 MIN_LOOKUPS = 1 << 13
@@ -24,7 +24,7 @@ MOST_AXES = 6
 # Points to be found in a triangulation, and its axes.
 MIN_PLACES = 1 << 9
 MOST_MESH_AXES = 8
-MIN_SIMPLICES = 1 << 10
+MIN_SIMPLICES = 1 << 8
 _EPS = float(np.finfo(np.float64).eps)
 
 
@@ -206,18 +206,37 @@ def _linear_nd(original):
     return wrapper
 
 
+# How BLAS rounds on this machine, by the number of axes.
+_ways: dict = {}
+
+
 def _transforms(original):
-    """Each simplex for itself."""
+    """The barycentric transforms of all simplices, in two and three axes."""
+
+    def own(points, simplices, eps, way):
+        n, d = len(simplices), points.shape[1]
+        made, left = np.empty((n, d + 1, d)), np.empty(n, bool)
+        if not _core.mesh_transforms(points, simplices, way, made, left):
+            return None
+        if left.any():
+            made[left] = original(points, simplices[left], eps)
+        return made
+
+    def find(d):
+        r = np.random.default_rng(d)
+        points = np.concatenate([r.normal(size=(600, d)), r.integers(0, 5, (100, d)) * 0.25])
+        simplices = r.integers(0, len(points), (1500, d + 1)).astype(np.intc)
+        expected = original(points, simplices, _EPS).tobytes()
+        _ways[d] = next((way for way in range(16) if own(points, simplices, _EPS, way).tobytes() == expected), None)
+        return _ways[d] is not None
 
     def wrapper(points, simplices, eps):
-        if len(simplices) < MIN_SIMPLICES or points.shape[1] > MOST_MESH_AXES:
-            return original(points, simplices, eps)
-        made = np.empty((len(simplices), points.shape[1] + 1, points.shape[1]))
-
-        def job(lo, hi):
-            made[lo:hi] = original(points, simplices[lo:hi], eps)
-
-        return original(points, simplices, eps) if spread(job, len(simplices), 1 << 8, len(simplices) // MIN_SIMPLICES * 2) is None else made
+        d = points.shape[1]
+        if d in (2, 3) and len(simplices) >= MIN_SIMPLICES and simplices.dtype == np.intc and trusted(f"transforms {d}", lambda: find(d)):
+            found = own(points, simplices, eps, _ways[d])
+            if found is not None:
+                return found
+        return original(points, simplices, eps)
 
     return wrapper
 
@@ -230,7 +249,7 @@ _KERNELS = "linear", "thin_plate_spline", "cubic", "quintic", "multiquadric", "i
 def _nearby(self, x):
     """The function through the nearest points of each place, or None."""
     dims, sides, n = x.shape[1], self.d.shape[1], self.neighbors + len(self.powers)
-    if len(x) * n > 1 << 25:
+    if len(x) * n > 1 << 25 or self.powers.max(initial=0) > 2:
         return None
     _, members = self._tree.query(x, self.neighbors)
     members, group = np.unique(np.sort(members.reshape(len(x), -1), axis=1), return_inverse=True, axis=0)

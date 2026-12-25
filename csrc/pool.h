@@ -28,6 +28,7 @@ void parallel(i64 tasks, F&& f) {
       d.failed = true;
     }
   };
+  if (tasks < 1) return;
   if (tasks < 2) job(&data, 0);
   else api().run(static_cast<int>(tasks), job, &data);
   if (data.failed) throw std::bad_alloc();

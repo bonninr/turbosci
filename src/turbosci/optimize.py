@@ -6,6 +6,8 @@ import math
 import numpy as np
 import scipy.optimize
 import scipy.optimize._minpack_py as _minpack_py
+from scipy._lib._util import rng_integers
+from scipy.optimize._differentialevolution import DifferentialEvolutionSolver as _Solver
 
 from . import _core
 from ._common import Module, patch, put, trusted
@@ -105,7 +107,38 @@ def _rosen(original):
     return wrapper
 
 
+def _mutate(original):
+    """A trial of the usual strategy for one member: the same draws, in the
+    same order, and one step for the numbers."""
+
+    def wrapper(self, candidate):
+        population, n = self.population, self.parameter_count
+        if type(self) is not _Solver or self.strategy != "best1bin" or type(candidate) is not int or type(population) is not np.ndarray or population.shape[1:] != (n,) or not population.flags.c_contiguous:
+            return original(self, candidate)
+        rng = self.random_number_generator
+        anyhow = rng_integers(rng, n)
+        rng.shuffle(self._random_population_index)
+        others = self._random_population_index[:6].tolist()
+        if candidate in others[:2]:
+            others.remove(candidate)
+        trial = np.empty(n)
+        _core.evolved(population, candidate, others[0], others[1], self.scale, rng.uniform(size=n), self.cross_over_probability, int(anyhow), trial)
+        return trial
+
+    return wrapper
+
+
+def _ensure_constraint(original):
+    def wrapper(self, trial):
+        if not _core.are_shares(trial):
+            original(self, trial)
+
+    return wrapper
+
+
 def install():
+    patch(_Solver, "_mutate", _mutate)
+    patch(_Solver, "_ensure_constraint", _ensure_constraint)
     patch(scipy.optimize, "linear_sum_assignment", _linear_sum_assignment)
     patch(scipy.optimize, "rosen", _rosen)
     put(_minpack_py, "_minpack", _Minpack(_minpack_py._minpack))

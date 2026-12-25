@@ -37,7 +37,8 @@ double apart(const double* a, const double* b, i64 d) {
 }
 double monomial(const double* x, const i64* powers, i64 d) {
   double made = 1;
-  for (i64 i = 0; i < d; ++i) made *= std::pow(x[i], static_cast<double>(powers[i]));
+  for (i64 i = 0; i < d; ++i)  // powers of 0, 1 and 2
+    if (powers[i]) made *= powers[i] == 1 ? x[i] : x[i] * x[i];
   return made;
 }
 

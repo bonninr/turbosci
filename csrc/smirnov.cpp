@@ -195,7 +195,7 @@ double smirnov(double points, double x) {
   const int n = static_cast<int>(points);
   double left = 0;
   const int whole = whole_part(n, x, &left);
-  if (whole == 0 || (whole == 1 && left == 0) || whole >= n - 1 || -2 * n * x * x < -80) return kNone;
+  if (whole == 0 || (whole == 1 && left == 0) || whole >= n - 1 || -2 * n * x * x < -700) return kNone;
   const int above = left == 0 ? whole : whole + 1;  // terms of the other sum
   if (above <= 3) return kNone;
   const int count = n - whole;

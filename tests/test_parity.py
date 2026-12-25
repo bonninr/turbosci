@@ -58,6 +58,17 @@ LEAST = {
     "stats.MIN_MOMENTS": 1,
     "stats.MIN_DRAWS": 1,
     "stats.MIN_TERMS": 1,
+    "sparse.MIN_NUMBERS": 1,
+    "interpolate.MIN_PLACES": 1,
+    "interpolate.MIN_SIMPLICES": 1,
+    "distance.MIN_PAIRS": 1,
+    "distributions.MIN_PLACES": 1 << 8,
+    "distributions.STEP": 1 << 5,
+    "special.MIN_ROWS": 1,
+    "signal.MIN_COSINES": 1 << 8,
+    "signal.MIN_STRAIGHT": 1 << 8,
+    "signal.MIN_WAVES": 1,
+    "ode.MIN_SAMPLES": 1,
     "_common.PATIENT": False,
 }
 

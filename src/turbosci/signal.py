@@ -17,7 +17,7 @@ import scipy.signal._upfirdn as _upfirdn
 from turbonum import split, threads
 
 from . import _core, spectra
-from ._common import MIN_ITEMS, Module, filled, in_order, other_axis, patch, plain, put, rows, spread_onto, trusted
+from ._common import MIN_ITEMS, Module, filled, in_order, other_axis, patch, plain, put, rows, spread, spread_onto, trusted
 from .spectra import LANES
 
 # The most terms of a recursion in our own loop.
@@ -28,6 +28,10 @@ MIN_OWN_FFT = 1 << 14
 WORTH = 1 << 16
 MIN_LINE = 1 << 10
 MIN_COSINES = 1 << 15
+# Filters without feedback on threads.
+MIN_STRAIGHT = 1 << 14
+MOST_WEIGHTS = 1 << 10
+MIN_WAVES = 1 << 17
 MIN_LINES = 1 << 10
 
 
@@ -560,6 +564,132 @@ def _hilbert(original):
     return wrapper
 
 
+def _straight(b, a, x):
+    """lfilter of a line without feedback: numpy's sums of products, a part of
+    the line at a time; or None."""
+    b, a = np.asarray(b), np.atleast_1d(a)
+    if b.ndim != 1 or a.shape != (1,) or not 1 < b.size <= MOST_WEIGHTS or not all(v.dtype.kind in "fc" and v.dtype.isnative and v.dtype.itemsize <= 16 for v in (b, a, x)):
+        return None
+    kind = np.result_type(b, a, x)
+    if kind.char not in "fdFD" or not a[0]:
+        return None
+    b, x = np.array(b, dtype=kind), np.asarray(x, dtype=kind)
+    b /= a.astype(kind)[0]
+    made, before = np.empty(x.size, kind), b.size - 1
+
+    def job(lo, hi):
+        first = max(lo - before, 0)
+        made[lo:hi] = np.convolve(b, x[first:hi])[lo - first : hi - first]
+
+    return None if spread(job, x.size, 1 << 11, x.size * b.size >> 17) is None else made
+
+
+def _lfilter(original):
+    def wrapper(*args, **kwargs):
+        if len(args) == 3 and type(args[2]) is np.ndarray and args[2].ndim == 1 and args[2].size >= MIN_STRAIGHT and np.size(args[1]) == 1 and (not kwargs or kwargs in ({"axis": 0}, {"axis": -1})):
+            found = _straight(*args)
+            if found is not None:
+                return found
+        return original(*args, **kwargs)
+
+    return wrapper
+
+
+def _spectrum(x, y, freqs, normalize, weights, floating_mean):
+    """scipy's lombscargle, with the waves made and multiplied a few rows at a
+    time on threads, and only what is summed up kept, in memory that is used
+    again. The sums are BLAS's over the same arrays."""
+    weights = np.ones_like(y) if weights is None else weights
+    if not (np.all(weights >= 0) and np.sum(weights) > 0):
+        return None
+    weights = weights * (1.0 / weights.sum())
+    x, y, weights = x.reshape(-1, 1), y.reshape(-1, 1), weights.reshape(-1, 1)
+    freqs = freqs.reshape(1, -1)
+    weights_y = weights * y
+    cos, sin, square = (np.empty((x.size, freqs.size)) for _ in range(3))
+    cross = np.empty_like(cos) if floating_mean else sin
+    few = max(1, (1 << 14) // freqs.size)
+
+    def before(first, last):
+        for lo in range(first, last, few):
+            hi = min(lo + few, last)
+            at = freqs * x[lo:hi]
+            c = np.cos(at, out=cos[lo:hi] if floating_mean else None)
+            s = np.sin(at, out=sin[lo:hi] if floating_mean else at)
+            np.multiply(c, c, out=square[lo:hi])
+            np.multiply(c, s, out=cross[lo:hi])
+
+    def after(first, last):
+        for lo in range(first, last, few):
+            hi = min(lo + few, last)
+            at = freqs * x[lo:hi]
+            at -= tau
+            c = np.cos(at, out=cos[lo:hi])
+            np.sin(at, out=sin[lo:hi])
+            np.multiply(c, c, out=square[lo:hi])
+
+    if spread(before, x.size) is None:
+        return None
+    Y = np.dot(weights.T, y)
+    CC = np.dot(weights.T, square)
+    SS = 1.0 - CC
+    CS = np.dot(weights.T, cross)
+    if floating_mean:
+        C, S = np.dot(weights.T, cos), np.dot(weights.T, sin)
+        CC -= C * C
+        SS -= S * S
+        CS -= C * S
+    tau = 0.5 * np.arctan2(2.0 * CS, CC - SS)
+    if spread(after, x.size) is None:
+        return None
+    YC, YS = np.dot(weights_y.T, cos), np.dot(weights_y.T, sin)
+    CC = np.dot(weights.T, square)
+    SS = 1.0 - CC
+    if floating_mean:
+        C, S = np.dot(weights.T, cos), np.dot(weights.T, sin)
+        YC -= Y * C
+        YS -= Y * S
+        CC -= C * C
+        SS -= S * S
+    least = np.finfo(np.float64).epsneg
+    CC[CC < least] = least
+    SS[SS < least] = least
+    a, b = YC / CC, YS / SS
+    power = np.squeeze(2.0 * (a * YC + b * YS))
+    if not normalize:
+        power *= float(x.shape[0]) / 4.0
+    else:
+        YY = np.dot(weights_y.T, y)
+        if floating_mean:
+            YY -= Y * Y
+        power *= 0.5 / np.squeeze(YY)
+    return power
+
+
+def _lombscargle(original):
+    def agrees():
+        r = np.random.default_rng(0)
+        x, y, freqs, weights = np.sort(r.random(180)) * 50, r.normal(size=180), np.linspace(0.1, 9, 401), r.random(180)
+        for normalize, w, mean in ((False, None, False), (True, weights, True)):
+            if original(x, y, freqs, normalize=normalize, weights=w, floating_mean=mean).tobytes() != _spectrum(x, y, freqs, normalize, w, mean).tobytes():
+                return False
+        return True
+
+    def wrapper(x, y, freqs, *args, **kwargs):
+        lines = (x, y, freqs) if kwargs.get("weights") is None else (x, y, freqs, kwargs["weights"])
+        if not args and set(kwargs) <= {"normalize", "weights", "floating_mean"} and all(type(v) is np.ndarray and v.ndim == 1 and v.dtype == np.float64 and v.dtype.isnative and v.flags.c_contiguous for v in lines):
+            normalize, mean = kwargs.get("normalize", False), kwargs.get("floating_mean", False)
+            normalize = {"power": False, "normalize": True}.get(normalize) if type(normalize) is str else normalize
+            if type(normalize) is bool and type(mean) is bool and x.size == y.size == lines[-1 if len(lines) == 4 else 0].size and x.size * freqs.size >= MIN_WAVES and freqs.size > 1:
+                if all(np.isfinite(v).all() for v in lines) and trusted("spectrum", agrees):
+                    found = _spectrum(x, y, freqs, normalize, kwargs.get("weights"), mean)
+                    if found is not None:
+                        return found
+        return original(x, y, freqs, *args, **kwargs)
+
+    return wrapper
+
+
 def _cosines(original):
     """Cosine and sine transforms over several axes: scipy's own threads."""
 
@@ -610,6 +740,9 @@ def install():
     for name in ("lfilter", "filtfilt", "sosfilt", "sosfiltfilt"):
         patch(scipy.signal, name, _channels)
         patch(_signaltools, name, _channels)  # as decimate and others call it
+    for module in (scipy.signal, _signaltools):
+        patch(module, "lfilter", _lfilter)
+    patch(scipy.signal, "lombscargle", _lombscargle)
     patch(_signaltools, "_sosfilt", _sosfilt)
     for name in ("lfilter_zi", "sosfilt_zi"):
         patch(_signaltools, name, _remembered)

@@ -10,8 +10,10 @@ from . import _core
 from ._common import patch, spread, trusted
 
 # Places worth threads, and those of a part.
-MIN_PLACES = 1 << 13
+MIN_PLACES = 1 << 15
 STEP = 1 << 11
+# More of them only wait for each other between the steps of a function.
+MOST_THREADS = 6
 # From here on scipy has another formula for the studentized range.
 MOST_FREEDOM = 100000
 # What is a number here.
@@ -41,7 +43,7 @@ def _over_places(original):
                         raise TypeError("another type")
                     made[lo:hi] = part
 
-                if spread(job, x.size, STEP, x.size // MIN_PLACES * 2) is not None:
+                if spread(job, x.size, STEP, min(MOST_THREADS, x.size // MIN_PLACES), parts=1) is not None:
                     return made.reshape(x.shape)
         return original(self, x, *args, **kwds)
 
@@ -134,7 +136,23 @@ def _pearsonr(original):
     return wrapper
 
 
+def _direct(original):
+    """Lines of numbers without a NaN: scipy looks at the names of all
+    arguments first, which takes longer than the test itself."""
+
+    def wrapper(*samples, **kwargs):
+        if not kwargs and len(samples) >= 2 and all(type(x) is np.ndarray and x.ndim == 1 and x.dtype == np.float64 and x.size >= 3 for x in samples):
+            if original.__name__ != "linregress" or len(samples) == 2 and samples[0].size == samples[1].size:
+                if all(np.isfinite(np.add.reduce(x)) for x in samples):
+                    return original(*samples, _no_deco=True)
+        return original(*samples, **kwargs)
+
+    return wrapper
+
+
 def install():
+    for name in ("kruskal", "linregress", "f_oneway"):
+        patch(scipy.stats, name, _direct)
     for name in ("pdf", "logpdf", "cdf", "logcdf", "sf", "logsf"):
         patch(scipy.stats.rv_continuous, name, _over_places)
     kind = type(scipy.stats.studentized_range)

@@ -3,7 +3,9 @@
 // where it began, for points on an edge. So each thread walks through its part
 // from a guess, and then the start of every part is walked again from where the
 // part before it ended, until the walk is on a simplex it was on before.
+#include <algorithm>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 #include "arrays.h"
@@ -11,6 +13,8 @@
 #include "lines.h"
 
 namespace turbosci {
+using i32 = std::int32_t;
+
 namespace {
 
 using std::size_t;
@@ -232,7 +236,107 @@ bool on_mesh(const Numbers& equations, const Numbers& transform, const Ints& nei
 
 }  // namespace
 
+// The transforms from places to barycentric coordinates of each simplex, as
+// scipy has them from LAPACK (dgetrf and dgetrs of OpenBLAS): elimination by
+// columns, then both triangles for each unit vector. How BLAS adds up products
+// and takes them away depends on the processor: kSum for the elimination and
+// kTake for the first triangle say whether at once or one by one, and with one
+// rounding or two. left[i] is true
+// where the matrix is nearly singular: those are left undone.
+template <int D, int kSum, int kTake>
+TURBO_INLINE bool transform_of(const double* points, const i32* corner, double* out) {
+  double a[D][D], x[D][D] = {}, norm = 0;  // a[column][row]
+  const double* last = points + static_cast<i64>(corner[D]) * D;
+  for (int j = 0; j < D; ++j)  // scipy's T[i, j], whose rows are LAPACK's columns
+    for (int i = 0; i < D; ++i) a[i][j] = points[static_cast<i64>(corner[j]) * D + i] - last[i];
+  for (int j = 0; j < D; ++j) {
+    double sum = 0;
+    for (int i = 0; i < D; ++i) sum += std::fabs(a[j][i]);
+    norm = std::max(norm, sum);
+  }
+  int pivot[D];
+  for (int j = 0; j < D; ++j) {
+    double* b = a[j];
+    for (int i = 0; i < j; ++i) std::swap(b[i], b[pivot[i]]);
+    for (int i = 1; i < D; ++i) {
+      if constexpr (kSum < 2) {
+        double sum = 0;
+        for (int k = 0; k < std::min(i, j); ++k) sum = kSum ? std::fma(a[k][i], b[k], sum) : sum + a[k][i] * b[k];
+        b[i] -= sum;
+      } else {
+        for (int k = 0; k < std::min(i, j); ++k) b[i] = kSum == 3 ? std::fma(-a[k][i], b[k], b[i]) : b[i] - a[k][i] * b[k];
+      }
+    }
+    int best = j;
+    for (int i = j + 1; i < D; ++i)
+      if (std::fabs(b[i]) > std::fabs(b[best])) best = i;
+    pivot[j] = best;
+    if (!(std::fabs(b[best]) > 1e-150)) return false;
+    if (best != j)
+      for (int k = 0; k <= j; ++k) std::swap(a[k][j], a[k][best]);
+    const double by = 1.0 / b[j];
+    for (int i = j + 1; i < D; ++i) b[i] *= by;
+  }
+  const auto take = [](double from, double p, double q) { return kTake == 1 ? std::fma(-p, q, from) : from - p * q; };
+  double most = 0;
+  for (int c = 0; c < D; ++c) {
+    double* b = x[c];
+    b[c] = 1;
+    for (int i = 0; i < D; ++i) std::swap(b[i], b[pivot[i]]);
+    if constexpr (kTake < 2) {
+      for (int i = 0; i < D; ++i)
+        for (int k = i + 1; k < D; ++k) b[k] = take(b[k], b[i], a[i][k]);
+    } else {
+      for (int i = 1; i < D; ++i) {
+        double sum = 0;
+        for (int k = 0; k < i; ++k) sum = kTake == 3 ? std::fma(a[k][i], b[k], sum) : sum + a[k][i] * b[k];
+        b[i] -= sum;
+      }
+    }
+    for (int i = D - 1; i >= 0; --i) {
+      b[i] *= 1.0 / a[i][i];
+      for (int k = 0; k < i; ++k) b[k] = take(b[k], b[i], a[i][k]);
+    }
+    double sum = 0;
+    for (int i = 0; i < D; ++i) sum += std::fabs(b[i]);
+    most = std::max(most, sum);
+    std::copy_n(b, D, out + c * D);
+  }
+  std::copy_n(last, D, out + D * D);
+  return norm * most < 1e10;
+}
+
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__) && defined(__gnu_linux__)
+#define TURBO_FUSED __attribute__((target_clones("fma", "default")))
+#else
+#define TURBO_FUSED
+#endif
+template <int D, int kSum, int kTake>
+TURBO_FUSED void transforms_of(const double* points, const i32* corners, double* out, bool* left, i64 lo, i64 hi) {
+  for (i64 s = lo; s < hi; ++s) left[s] = !transform_of<D, kSum, kTake>(points, corners + s * (D + 1), out + s * (D + 1) * D);
+}
+
+bool transforms(const py::array_t<double, py::array::c_style>& points, const py::array_t<i32, py::array::c_style>& corners, int way, py::array_t<double, py::array::c_style>& out, py::array_t<bool, py::array::c_style>& left) {
+  if (points.ndim() != 2 || corners.ndim() != 2 || corners.shape(1) != points.shape(1) + 1) return false;
+  const i64 d = points.shape(1), n = corners.shape(0);
+  if ((d != 2 && d != 3) || out.size() != n * (d + 1) * d || left.size() != n) return false;
+  const double* p = points.data();
+  const i32* c = corners.data();
+  double* to = out.mutable_data();
+  bool* undone = left.mutable_data();
+  const py::gil_scoped_release free;
+  using Run = void(const double*, const i32*, double*, bool*, i64, i64);
+  const auto pick = [&]<int... kWay>(std::integer_sequence<int, kWay...>) {
+    static constexpr Run* kRuns[2][16] = {{&transforms_of<2, kWay % 4, kWay / 4>...}, {&transforms_of<3, kWay % 4, kWay / 4>...}};
+    return kRuns[d - 2][way & 15];
+  };
+  Run* run = pick(std::make_integer_sequence<int, 16>{});
+  ranges(n, parts(n, n * 32), [&](i64 lo, i64 hi) { run(p, c, to, undone, lo, hi); });
+  return true;
+}
+
 void add_mesh(py::module_& m) {
+  m.def("mesh_transforms", &transforms, py::arg("points"), py::arg("corners"), py::arg("way"), py::arg("out").noconvert(), py::arg("left").noconvert());
   m.def("find_simplices", &find_simplices, py::arg("equations"), py::arg("transform"), py::arg("neighbours"), py::arg("low"), py::arg("high"), py::arg("scale"), py::arg("shift"), py::arg("eps"), py::arg("eps_broad"), py::arg("x"), py::arg("out").noconvert());
   m.def("on_mesh", &on_mesh, py::arg("equations"), py::arg("transform"), py::arg("neighbours"), py::arg("low"), py::arg("high"), py::arg("scale"), py::arg("shift"), py::arg("eps"), py::arg("eps_broad"), py::arg("x"), py::arg("simplices"), py::arg("values"), py::arg("fill"), py::arg("out").noconvert());
 }

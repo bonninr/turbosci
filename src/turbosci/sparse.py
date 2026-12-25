@@ -144,10 +144,12 @@ _TRIES = {
 def _function(name):
     """A function of _sparsetools that is ours where it pays."""
     original, own, run = getattr(_sparsetools, name), _OWN[name], _TRIES[name]
+    # A few rows may still meet many of the other matrix.
+    other = 7 if name == "csr_matmat" else 0
     values = -1 if name == "csr_sort_indices" else 5 if name in ("csr_matvecs", "coo_tocsr") else 4
 
     def function(*args):
-        if args[values].size >= MIN_NUMBERS and _alike(name, run) and own(*args):
+        if (args[values].size >= MIN_NUMBERS or other and args[other].size >= MIN_NUMBERS) and _alike(name, run) and own(*args):
             return None
         return original(*args)
 

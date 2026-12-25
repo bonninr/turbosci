@@ -28,71 +28,88 @@ Status: draft. Tested on Linux x64 with Python 3.13 and scipy 1.18. Needs turbon
 - **Fits**: `curve_fit` and `leastsq` without bounds or derivatives, apart from the function itself.
 - **Interpolators**: linear `interp1d`, `NearestNDInterpolator`, and linear `RegularGridInterpolator` from three dimensions on.
 
-Speed-up over scipy 1.18.1 on an AMD Ryzen 9 3900X (12 cores, 24 threads, AVX2), milliseconds, median of 3 rounds of the cases in `bench/bench.py`:
+Speed-up over scipy 1.18.1 on an AMD Ryzen 9 5900X (12 cores, 24 threads, AVX2), milliseconds, median of 3 rounds of the cases in `bench/bench.py`:
 
 | Case | scipy | turbosci | Faster |
 |---|---|---|---|
-| median_filter | 236.92 | 0.84 | 280.89x |
-| medfilt | 237.69 | 0.89 | 267.97x |
-| medfilt2d | 181.49 | 0.92 | 197.60x |
-| mannwhitneyu, rows | 179.57 | 1.49 | 120.75x |
-| RegularGridInterpolator 3-D | 23.43 | 0.33 | 71.13x |
-| maximum_filter | 34.64 | 0.49 | 70.17x |
-| wilcoxon, rows | 191.86 | 2.78 | 68.95x |
-| affine_transform, order 1 | 70.20 | 1.08 | 65.01x |
-| shift | 135.67 | 2.13 | 63.80x |
-| zoom | 184.19 | 2.99 | 61.61x |
-| kruskal, rows | 177.23 | 3.07 | 57.75x |
-| rankdata, rows | 144.85 | 2.65 | 54.73x |
-| sosfiltfilt, channels | 32.76 | 0.61 | 54.01x |
-| correlate 5x5 | 32.49 | 0.70 | 46.58x |
-| interp1d | 41.20 | 0.92 | 44.69x |
-| psi | 8.24 | 0.21 | 38.52x |
-| gaussian_kde, 2-D | 272.25 | 7.34 | 37.07x |
-| KDTree.query | 148.46 | 4.18 | 35.50x |
-| grey_dilation, structure | 18.76 | 0.55 | 34.01x |
-| gaussian_kde | 256.51 | 7.70 | 33.31x |
-| rotate | 204.09 | 6.17 | 33.09x |
-| gaussian_filter | 25.03 | 0.79 | 31.63x |
-| j0 | 4.77 | 0.15 | 31.27x |
-| decimate, channels | 37.25 | 1.37 | 27.11x |
-| cdist euclidean | 36.55 | 1.41 | 25.88x |
-| maximum_filter, footprint | 13.53 | 0.53 | 25.71x |
-| ndtr | 3.50 | 0.14 | 24.77x |
-| sosfilt, channels | 11.96 | 0.50 | 24.06x |
-| gammaln | 13.17 | 0.55 | 23.98x |
-| sobel | 11.69 | 0.50 | 23.25x |
-| binary_erosion | 24.75 | 1.11 | 22.30x |
-| cdist cosine | 28.37 | 1.34 | 21.24x |
-| lfilter, channels | 10.42 | 0.49 | 21.21x |
-| binary_opening 5x5 | 72.98 | 3.72 | 19.64x |
-| expit | 5.31 | 0.28 | 18.85x |
-| resample_poly, channels | 34.51 | 1.84 | 18.78x |
-| spline_filter | 24.42 | 1.31 | 18.68x |
-| cdist correlation | 29.20 | 1.58 | 18.54x |
-| pdist euclidean | 25.10 | 1.39 | 18.12x |
-| ndtri | 11.51 | 0.64 | 17.98x |
-| NearestNDInterpolator | 51.75 | 3.17 | 16.32x |
-| erf | 4.98 | 0.31 | 16.14x |
-| map_coordinates | 139.37 | 8.71 | 15.99x |
-| pdist cityblock | 19.63 | 1.27 | 15.43x |
-| pdist cosine | 19.13 | 1.30 | 14.72x |
-| KDTree.query_ball_point | 355.12 | 27.33 | 12.99x |
-| gammainc | 78.30 | 6.41 | 12.21x |
-| fft, rows | 8.68 | 0.76 | 11.45x |
-| rfft, rows | 5.94 | 0.59 | 10.11x |
-| uniform_filter | 13.01 | 1.35 | 9.62x |
-| savgol_filter | 12.57 | 1.48 | 8.50x |
-| rfft2 | 12.61 | 1.71 | 7.36x |
-| irfft, rows | 51.81 | 7.24 | 7.15x |
-| fft, columns | 10.24 | 1.74 | 5.89x |
-| hilbert, channels | 27.15 | 5.55 | 4.89x |
-| fftconvolve, images | 77.78 | 18.45 | 4.22x |
-| fft2 | 31.49 | 7.84 | 4.02x |
-| fftconvolve, channels | 36.88 | 10.44 | 3.53x |
-| geometric mean of 58 cases | | | **24.74x** |
+| median_filter | 238.81 | 1.20 | 199.48x |
+| medfilt | 238.52 | 1.22 | 195.27x |
+| medfilt2d | 217.90 | 1.16 | 188.02x |
+| mannwhitneyu, rows | 205.26 | 2.27 | 90.35x |
+| maximum_filter | 39.45 | 0.51 | 77.47x |
+| interp1d | 50.45 | 0.68 | 73.90x |
+| wilcoxon, rows | 216.04 | 3.05 | 70.83x |
+| zoom | 203.46 | 2.96 | 68.62x |
+| sosfiltfilt, channels | 35.29 | 0.55 | 64.20x |
+| rankdata, rows | 173.37 | 2.78 | 62.30x |
+| affine_transform, order 1 | 65.16 | 1.05 | 62.20x |
+| kruskal, rows | 204.39 | 3.41 | 59.87x |
+| shift | 148.66 | 2.49 | 59.70x |
+| RegularGridInterpolator 3-D | 20.99 | 0.42 | 49.88x |
+| correlate 5x5 | 35.61 | 0.82 | 43.53x |
+| binary_erosion | 24.03 | 0.57 | 41.79x |
+| sosfilt, channels | 15.16 | 0.38 | 39.67x |
+| lfilter, channels | 14.22 | 0.38 | 37.26x |
+| KDTree.query | 153.78 | 4.41 | 34.85x |
+| rotate | 216.56 | 7.27 | 29.77x |
+| maximum_filter, footprint | 15.56 | 0.56 | 27.83x |
+| grey_dilation, structure | 17.46 | 0.66 | 26.49x |
+| rfft, rows | 13.78 | 0.53 | 26.07x |
+| map_coordinates | 107.09 | 4.14 | 25.84x |
+| psi | 9.36 | 0.37 | 25.02x |
+| spline_filter | 26.36 | 1.07 | 24.74x |
+| cdist euclidean | 43.78 | 1.93 | 22.71x |
+| j0 | 5.68 | 0.26 | 21.70x |
+| decimate, channels | 33.91 | 1.58 | 21.50x |
+| cdist cosine | 33.39 | 1.57 | 21.31x |
+| gaussian_filter | 23.66 | 1.11 | 21.26x |
+| cdist correlation | 34.81 | 1.66 | 21.01x |
+| fft, rows | 13.33 | 0.66 | 20.12x |
+| gaussian_kde | 222.77 | 11.08 | 20.10x |
+| gaussian_kde, 2-D | 238.33 | 11.87 | 20.08x |
+| binary_opening 5x5 | 76.90 | 3.91 | 19.64x |
+| fft, columns | 14.68 | 0.77 | 19.01x |
+| pdist euclidean | 28.97 | 1.53 | 18.97x |
+| ndtr | 4.24 | 0.22 | 18.89x |
+| NearestNDInterpolator | 55.25 | 2.99 | 18.48x |
+| gammaln | 14.34 | 0.78 | 18.47x |
+| resample_poly, channels | 35.32 | 1.96 | 18.02x |
+| hilbert, channels | 26.43 | 1.48 | 17.85x |
+| uniform_filter | 15.85 | 0.92 | 17.23x |
+| pdist cityblock | 22.32 | 1.33 | 16.79x |
+| sobel | 10.54 | 0.63 | 16.71x |
+| fftconvolve, channels | 29.77 | 1.78 | 16.70x |
+| pdist cosine | 21.47 | 1.31 | 16.41x |
+| KDTree.query_ball_point | 377.76 | 24.58 | 15.37x |
+| erf | 5.43 | 0.39 | 13.74x |
+| expit | 5.77 | 0.43 | 13.30x |
+| rfft2 | 13.66 | 1.15 | 11.87x |
+| ndtri | 12.13 | 1.03 | 11.83x |
+| gammainc | 76.99 | 8.19 | 9.40x |
+| savgol_filter | 10.82 | 1.67 | 6.48x |
+| fft2 | 28.96 | 4.62 | 6.27x |
+| irfft, rows | 48.78 | 7.96 | 6.13x |
+| fftconvolve, images | 66.10 | 13.80 | 4.79x |
+| geometric mean of 58 cases | | | **26.65x** |
 
-On an Intel Core i3-3220 (2012: 2 cores, 4 threads, SSE4.2 without AVX2) the same 58 cases reach **3.83x**. Highest: `mannwhitneyu` of rows 17.0x, `medfilt` 16.9x. Lowest: `savgol_filter` 1.29x, `pdist` cosine 1.49x, `cdist` cosine and correlation 1.85x.
+Whole programs, over made-up data of a realistic size, on the same processor, with turbonum installed as well: the median of 5 rounds, and one run in a new process (`python bench/programs.py --rounds 5`, and with `--first`):
+
+| Program | scipy ms | turbosci ms | Faster | First run |
+|---|---|---|---|---|
+| weather map: interpolation, smoothing | 113.8 | 3.1 | 36.35x | 10.94x |
+| nearest shops | 363.1 | 14.1 | 25.70x | 17.28x |
+| cells under a microscope: threshold, labels, sizes | 890.0 | 43.6 | 20.40x | 13.90x |
+| photo: noise, sharpness, edges, rotation | 360.6 | 20.6 | 17.47x | 11.14x |
+| vibration records: envelope spectra | 428.6 | 47.2 | 9.08x | 7.19x |
+| A/B test: ranks, bootstrap | 845.4 | 103.1 | 8.20x | 5.26x |
+| audio: filters, resampling, spectrogram, echo | 221.3 | 31.8 | 6.95x | 5.07x |
+| ECG: filters, beats, spectrum | 55.5 | 12.1 | 4.59x | 3.26x |
+| curve_fit | 53.7 | 14.2 | 3.78x | 3.98x |
+| Lorenz system, solve_ivp | 166.9 | 55.3 | 3.02x | 3.01x |
+| hierarchical clusters | 92.5 | 30.9 | 2.99x | 2.47x |
+| geometric mean | | | **8.88x** | **6.22x** |
+
+On an Intel Core i3-3220 (2012: 2 cores, 4 threads, SSE4.2 without AVX2) the 58 single cases reach **3.83x**. Highest: `mannwhitneyu` of rows 17.0x, `medfilt` 16.9x. Lowest: `savgol_filter` 1.29x, `pdist` cosine 1.49x, `cdist` cosine and correlation 1.85x.
 
 ## How it works
 
@@ -122,6 +139,8 @@ The parts:
 - **Affine transforms** add up offset, row and column in this order, so each row runs with an offset of its own. `zoom` and `shift` are split where the shifted row numbers are exact.
 - **Large results** are written past the caches.
 - **Threads** take the next part when they are done with one, so that a late thread does not hold up the others.
+
+On tiny inputs the checks take 0.5 to 5 µs per call; `welch` of 100 numbers takes 17 µs more than in scipy and `csd` of 2,000 numbers 78 µs more.
 
 What goes to scipy as it is:
 

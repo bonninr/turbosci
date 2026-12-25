@@ -545,4 +545,6 @@ def probability_of_words():
 
 
 if __name__ == "__main__":
+    import more_programs  # noqa: F401
+
     main("turbosci,turbonum")

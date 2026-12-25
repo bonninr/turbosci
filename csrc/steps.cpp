@@ -236,15 +236,6 @@ void products(T* a, i64 a_step, const T* b, i64 b_step, i64 rows, i64 n, bool fu
   (void)fused;
 }
 
-bool may_fuse() {
-#ifdef TURBOSCI_FUSED
-  __builtin_cpu_init();
-  return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-#else
-  return false;
-#endif
-}
-
 // a *= b for complex matrices whose rows lie next to each other.
 bool product(py::array& a, const py::array& b, bool fused) {
   if (a.ndim() != 2 || b.ndim() != 2 || a.shape(0) != b.shape(0) || a.shape(1) != b.shape(1) || !a.writeable()) return false;
@@ -331,6 +322,15 @@ py::object local_maxima(const py::array& x) {
 }
 
 }  // namespace
+
+bool may_fuse() {
+#ifdef TURBOSCI_FUSED
+  __builtin_cpu_init();
+  return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+  return false;
+#endif
+}
 
 void one_sided_line(double* line, i64 n, i64 twice, i64 none) {
   Shape s;

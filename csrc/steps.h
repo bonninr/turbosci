@@ -16,5 +16,6 @@ void add_steps(py::module_& m);
 // on 0; and a *= b, false where this processor cannot do it as asked.
 void one_sided_line(double* line, std::int64_t n, std::int64_t twice, std::int64_t none);
 bool product_line(double* a, const double* b, std::int64_t n, bool fused);
+bool may_fuse();  // whether the processor has loops that round once
 
 }  // namespace turbosci

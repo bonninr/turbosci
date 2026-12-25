@@ -864,9 +864,7 @@ bool segments(const py::array& x, const py::array_t<double, py::array::c_style>&
   // A ShortTimeFFT hands the segments of a single line to scipy.fft one by one.
   const bool averages = made == static_cast<int>(Made::averages), alone = d == 1 && (made < 2 || averages);
   if (w < 1 || w > n || w > length || !Plan::fits(n, true, alone)) return false;
-#if !(defined(__x86_64__) && defined(__GNUC__))
-  if (fused) return false;
-#endif
+  if (fused && !may_fuse()) return false;
   for (int k = 0; k < d; ++k)
     if (x.strides(k) % 8) return false;
   const i64 lines = x.size() / length;

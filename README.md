@@ -102,7 +102,46 @@ Speed-up over scipy 1.18.1 on an AMD Ryzen 9 5900X (12 cores, 24 threads, AVX2),
 | fftconvolve, images | 66.10 | 13.80 | 4.79x |
 | geometric mean of 58 cases | | | **26.65x** |
 
-Whole programs, over made-up data of a realistic size, on the same processor, with turbonum installed as well: the median of 5 rounds, and one run in a new process (`python bench/programs.py --rounds 5`, and with `--first`):
+All 33 programs of `bench/programs.py`, on an AMD Ryzen 9 3900X (12 cores, 24 threads, AVX2) with Linux, with turbonum installed as well, median of 3 rounds; the results of both are compared bit for bit:
+
+| Program | scipy ms | turbosci ms | Faster |
+|---|---|---|---|
+| weather_map | 117.7 | 3.8 | 31.39x |
+| smooth_curves | 1377.4 | 47.7 | 28.90x |
+| nearest_shops | 344.6 | 12.0 | 28.82x |
+| body_scan | 1306.0 | 48.6 | 26.87x |
+| count_cells | 1187.8 | 45.1 | 26.36x |
+| photo_repair | 366.1 | 20.6 | 17.77x |
+| touching_coins | 235.9 | 18.5 | 12.72x |
+| bearing_fault | 465.0 | 46.1 | 10.08x |
+| star_light | 2140.2 | 306.1 | 6.99x |
+| ab_test | 804.6 | 115.9 | 6.94x |
+| dense_places | 469.0 | 68.3 | 6.87x |
+| heartbeat | 49.2 | 9.6 | 5.11x |
+| audio | 226.3 | 46.2 | 4.90x |
+| rivers_and_rain | 341.4 | 73.7 | 4.63x |
+| radio | 105.2 | 24.6 | 4.28x |
+| find_a_picture | 92.8 | 24.0 | 3.87x |
+| similar_articles | 629.4 | 180.0 | 3.50x |
+| survey_answers | 165.2 | 49.5 | 3.34x |
+| fit_a_curve | 50.7 | 15.9 | 3.19x |
+| lorenz | 170.5 | 59.7 | 2.86x |
+| rank_the_web | 295.3 | 107.1 | 2.76x |
+| jpeg | 49.4 | 19.9 | 2.48x |
+| integrals | 117.0 | 47.4 | 2.47x |
+| brain_waves | 77.9 | 37.7 | 2.07x |
+| customer_groups | 67.5 | 33.1 | 2.04x |
+| which_distribution | 146.5 | 79.8 | 1.84x |
+| epidemic | 22.8 | 14.1 | 1.62x |
+| chromatogram | 41.9 | 26.3 | 1.59x |
+| who_does_what | 34.9 | 22.1 | 1.58x |
+| minimize_functions | 118.8 | 76.0 | 1.56x |
+| probability_of_words | 103.3 | 71.3 | 1.45x |
+| heat_equation | 478.0 | 351.4 | 1.36x |
+| matrices | 116.2 | 116.7 | 1.00x |
+| geometric mean | | | **4.54x** |
+
+Eleven of them on the processor of the first table, with an earlier version, over made-up data of a realistic size, with turbonum installed as well: the median of 5 rounds, and one run in a new process (`python bench/programs.py --rounds 5`, and with `--first`):
 
 | Program | scipy ms | turbosci ms | Faster | First run |
 |---|---|---|---|---|

@@ -1,4 +1,4 @@
-// Filters over channels, ranks over rows and density estimates, on all cores.
+// Ranks over rows and density estimates, on all cores.
 // Each function says whether it did the work; if not, the call is scipy's.
 #include "lines.h"
 
@@ -22,100 +22,6 @@ using Array = py::array_t<double, py::array::c_style>;
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 
-// ---- Filters ---------------------------------------------------------------
-
-bool is_double(const py::array& x) { return is_type<double>(x) && plain(x); }
-
-// Filters the lines of x along an axis, into the same places of `out` or, with
-// `apart`, into its rows, one line after the other. Sections if `a` is None, else one recursion. With `start` (the
-// states for a first number of 1) there and back again, the ends of each line
-// turned around its first and last number for `edge` numbers.
-bool filter(const Array& b, const py::object& a, const py::object& start, i64 edge, const py::array& x, int axis, bool apart, py::array& out) {
-  if (!is_double(x) || !is_double(out) || !out.writeable() || axis < 0 || axis >= x.ndim() || x.size() != out.size()) return false;
-  const bool sections = a.is_none(), both = !start.is_none();
-  const Shape s(x, axis);
-  const Array down = sections ? Array() : a.cast<Array>();
-  if (sections ? b.ndim() != 2 || b.shape(1) != 6 : b.ndim() != 1 || b.size() != down.size() || b.size() < 2 || b.size() > 16) return false;
-  const i64 count = sections ? b.shape(0) : b.size(), states = sections ? 2 * count : count - 1;
-  Array z;
-  if (both) {
-    z = start.cast<Array>();
-    if (z.size() != states || edge < 0 || edge >= s.n) return false;
-  } else {
-    edge = 0;
-  }
-  const auto* from = static_cast<const double*>(x.data());
-  auto* to = static_cast<double*>(out.mutable_data());
-  py::gil_scoped_release nogil;
-  const i64 n = s.n, length = n + 2 * edge, size = s.lines() * n, blocks = s.blocks();
-  const bool past = goes_past(2 * size * 8);
-  std::atomic<bool> odd{false};  // numpy would warn about infinite ends
-  ranges(blocks, parts(blocks, size), [&](i64 lo, i64 hi) {
-    const auto held = room<double>(length * s.together()), spare = room<double>(n * kLanes);
-    std::vector<double> state(static_cast<std::size_t>(states * kLanes));
-    const RowOut<double> made(n, past);
-    const auto run = [&](double* lines, bool back) {
-      if (both) {
-        const double* first = back ? lines + (length - 1) * kLanes : lines;
-        for (i64 k = 0; k < states; ++k)
-          for (i64 l = 0; l < kLanes; ++l) {
-            const double value = state[static_cast<std::size_t>(k * kLanes + l)] = z.data()[k] * first[l];
-            if (!std::isfinite(value)) odd = true;
-          }
-      } else {
-        std::fill(state.begin(), state.end(), 0.0);
-      }
-      if (sections) loops().sections(b.data(), count, lines, length, back, state.data());
-      else loops().recursive(b.data(), down.data(), count, lines, length, back, state.data());
-    };
-    for (i64 block = lo; block < hi && !odd; ++block) {
-      read_lines(from, s, block, held.get() + edge * kLanes, length);
-      for (i64 g = 0; g < groups(s, block); ++g) {
-        double* lines = held.get() + g * length * kLanes;
-        double *first = lines + edge * kLanes, *last = first + (n - 1) * kLanes;
-        for (i64 i = 1; i <= edge; ++i)
-          for (i64 l = 0; l < kLanes; ++l) {
-            first[l - i * kLanes] = 2 * first[l] - first[l + i * kLanes];
-            last[l + i * kLanes] = 2 * last[l] - last[l - i * kLanes];
-            if (!std::isfinite(first[l - i * kLanes]) || !std::isfinite(last[l + i * kLanes])) odd = true;
-          }
-        run(lines, false);
-        if (both) run(lines, true);
-      }
-      if (apart) write_rows<double>(held.get() + edge * kLanes, length, n, s, block, to, past ? &made : nullptr, spare.get());
-      else write_lines<double>(held.get() + edge * kLanes, length, s, block, to, past ? &made : nullptr, spare.get());
-    }
-  });
-  return !odd;
-}
-
-// Sections over the rows of x, in place, from the states (rows, sections, 2)
-// to those after the last number.
-bool filter_on(const Array& sos, py::array& x, py::array& states) {
-  if (!is_double(x) || !is_double(states) || !x.writeable() || !states.writeable() || x.ndim() != 2 || sos.ndim() != 2 || sos.shape(1) != 6)
-    return false;
-  const i64 count = sos.shape(0);
-  if (!count || states.size() != x.shape(0) * count * 2) return false;
-  const Shape s(x, 1);
-  auto *at = static_cast<double*>(x.mutable_data()), *z = static_cast<double*>(states.mutable_data());
-  py::gil_scoped_release nogil;
-  const i64 blocks = s.blocks(), many = 2 * count;
-  ranges(blocks, parts(blocks, s.outer * s.n), [&](i64 lo, i64 hi) {
-    const auto held = room<double>(s.n * kLanes), spare = room<double>(s.n * kLanes), state = room<double>(many * kLanes);
-    for (i64 b = lo; b < hi; ++b) {
-      const i64 used = std::min(kLanes, s.outer - b * kLanes);
-      for (i64 k = 0; k < many; ++k)
-        for (i64 l = 0; l < kLanes; ++l) state[k * kLanes + l] = z[(b * kLanes + std::min(l, used - 1)) * many + k];
-      read_lines(at, s, b, held.get(), s.n);
-      loops().sections(sos.data(), count, held.get(), s.n, false, state.get());
-      write_lines<double>(held.get(), s.n, s, b, at, nullptr, spare.get());
-      for (i64 k = 0; k < many; ++k)
-        for (i64 l = 0; l < used; ++l) z[(b * kLanes + l) * many + k] = state[k * kLanes + l];
-    }
-  });
-  return true;
-}
-
 // The lines of x along an axis as the rows of `out`.
 bool lines_apart(const py::array& x, int axis, py::array& out) {
   if (!plain(x) || !plain(out) || !out.writeable() || axis < 0 || axis >= x.ndim() || x.size() != out.size()) return false;
@@ -138,45 +44,6 @@ bool lines_apart(const py::array& x, int axis, py::array& out) {
     return true;
   };
   return x.itemsize() == 8 ? work(0.0) : work(0.0f);
-}
-
-// upfirdn with zeros past the edges. h as scipy keeps it: the numbers of each
-// phase from the last to the first, one phase after the other.
-bool resample(const py::array& x, const Array& h, py::array& out, i64 up, i64 down, int axis) {
-  if (!is_double(x) || !is_double(out) || !out.writeable() || x.ndim() != out.ndim() || axis < 0 || axis >= x.ndim()) return false;
-  if (up < 1 || down < 1 || h.size() < up || h.size() % up) return false;
-  for (int i = 0; i < x.ndim(); ++i)
-    if (i != axis && x.shape(i) != out.shape(i)) return false;
-  for (i64 k = 0; k < h.size(); ++k)
-    if (!std::isfinite(h.data()[k])) return false;
-  const Shape s(x, axis), made(out, axis);
-  const i64 taps = h.size() / up, before = taps - 1;
-  std::vector<i64> at, phase;
-  for (i64 k = 0, place = 0, t = 0; k < made.n; ++k) {
-    if (place >= s.n + before) return false;
-    at.push_back(place);
-    phase.push_back(t * taps);
-    t += down;
-    place += t / up;
-    t %= up;
-  }
-  const auto* from = static_cast<const double*>(x.data());
-  auto* to = static_cast<double*>(out.mutable_data());
-  py::gil_scoped_release nogil;
-  const i64 length = s.n + 2 * before, size = made.lines() * made.n, blocks = s.blocks();
-  const bool past = goes_past((size + s.lines() * s.n) * 8);
-  ranges(blocks, parts(blocks, size * 4), [&](i64 lo, i64 hi) {
-    const auto held = room<double>(length * s.together()), results = room<double>(made.n * s.together()), spare = room<double>(made.n * kLanes);
-    std::fill_n(held.get(), length * s.together(), 0.0);
-    const RowOut<double> row(made.n, past);
-    for (i64 b = lo; b < hi; ++b) {
-      read_lines(from, s, b, held.get() + before * kLanes, length);
-      for (i64 g = 0; g < groups(s, b); ++g)
-        loops().resampled(held.get() + g * length * kLanes, h.data(), taps, at.data(), phase.data(), made.n, results.get() + g * made.n * kLanes);
-      write_lines<double>(results.get(), made.n, made, b, to, past ? &row : nullptr, spare.get());
-    }
-  });
-  return true;
 }
 
 // ---- Ranks -----------------------------------------------------------------
@@ -443,11 +310,8 @@ void density(const Array& points, const Array& values, const Array& places, doub
 }  // namespace
 
 void add_lines(py::module_& m) {
-  m.def("line_filter", &filter);
   m.def("stream_from", [](i64 bytes) { return std::exchange(stream_from(), bytes); });
-  m.def("line_filter_on", &filter_on);
   m.def("lines_apart", &lines_apart);
-  m.def("line_resample", &resample);
   m.def("line_rank", &rank);
   m.def("line_rank_sums", &rank_sums, py::arg("samples"), py::arg("axis"), py::arg("apart"), py::arg("sums").noconvert(), py::arg("ties").noconvert(),
         py::arg("counts").noconvert());

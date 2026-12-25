@@ -126,19 +126,31 @@ def in_order(x) -> bool:
     return type(x) is np.ndarray and all(a >= b > 0 for a, b in zip(x.strides, (*x.strides[1:], x.itemsize)))
 
 
+# Whether a comparison waits until it pays; tests have it at once.
+PATIENT = True
 _trusted: dict[str, bool] = {}
+_seen: dict[str, int] = {}
 
 
-def trusted(name, same) -> bool:
+def trusted(name, same, size=0, least=0) -> bool:
     """Whether a loop of our own gives scipy's bits on this machine: same()
     compares them once. Compilers for other processors may round a * b + c
-    once where ours rounds twice."""
-    if name not in _trusted:
+    once where ours rounds twice.
+
+    That takes a while, so it waits until calls with `least` items have been
+    seen, `size` of them in this one: scipy does the work until then."""
+    known = _trusted.get(name)
+    if known is None:
+        if least and PATIENT:
+            _seen[name] = _seen.get(name, 0) + size
+            if _seen[name] < least:
+                return False
         try:
-            _trusted[name] = bool(same())
+            known = bool(same())
         except Exception:
-            _trusted[name] = False
-    return _trusted[name]
+            known = False
+        _trusted[name] = known
+    return known
 
 
 def join(parts, axis):

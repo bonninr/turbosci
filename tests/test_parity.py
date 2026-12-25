@@ -38,6 +38,7 @@ LEAST = {
     "spectra.SLAB": 1 << 14,
     "signal.MIN_FFT": 1 << 16,
     "stats.MIN_PAIRS": 1 << 16,
+    "_common.PATIENT": False,
 }
 
 
@@ -754,9 +755,9 @@ def test_own_grid(d):
 
 def test_own_loops_are_trusted_or_left(monkeypatch):
     """What runs where a compiler made scipy round in another way."""
-    monkeypatch.setattr(turbosci._common, "trusted", lambda name, same: False)
+    monkeypatch.setattr(turbosci._common, "trusted", lambda name, same, *when: False)
     for module in (turbosci.distance, turbosci.image, turbosci.interpolate, turbosci.signal, turbosci.stats):
-        monkeypatch.setattr(module, "trusted", lambda name, same: False)
+        monkeypatch.setattr(module, "trusted", lambda name, same, *when: False)
     for metric in turbosci.distance.OWN:
         check(lambda: (distance.pdist(P, metric), distance.cdist(A, B, metric)))
     for axis in (0, 1):
@@ -779,12 +780,107 @@ def test_own_loops_run():
     stats.rankdata(X, axis=1)
     for name in ("correlate1d", "uniform1d", "extreme1d", "spline", "rank", "footprint", "correlate", "zoom", "affine"):
         WAYS[name](X, "mirror")
-    names = "sections sosfilt lfilter filtfilt sosfiltfilt upfirdn ranks density linear medfilt2d spline_filter1d rank_filter correlate zoom_shift geometric_transform".split()
+    names = "sections recursion upfirdn ranks density linear medfilt2d spline_filter1d rank_filter correlate zoom_shift geometric_transform".split()
     names += ["correlate1d correlate", "uniform_filter1d uniform", "min_or_max_filter1d minimum", "min_or_max_filter1d maximum", "min_or_max_filter 0", "min_or_max_filter 1"]
     expected = dict.fromkeys([*turbosci.distance.OWN, *names], True)
     if platform.system() == "Darwin":  # its compiler sums the products in another order
         expected.update((name, turbosci._common._trusted[name]) for name in ("cosine", "correlation"))
     assert turbosci._common._trusted == expected
+
+
+CASCADES = {
+    "quick": signal.butter(4, [0.2, 0.4], "bandpass", output="sos"),
+    "some_slow": signal.butter(2, 0.05, output="sos"),
+    "slow": signal.butter(4, [0.003, 0.2], "bandpass", output="sos"),
+    "steep": signal.ellip(8, 1, 80, 0.3, output="sos"),
+    "one": signal.butter(1, 0.3, output="sos"),
+    "odd": signal.butter(5, 0.3, output="sos"),
+    "long": signal.butter(19, 0.4, output="sos"),
+    "sums": np.array([[1.0, 0, 0, 1, -1, 0]]),
+    "moving": np.array([[0.5, 0.2, 0.3, 1, 0, 0]] * 2),
+}
+RECURSIONS = {
+    "notch": signal.iirnotch(0.2, 30),
+    "mean": ([0.1], [1, -0.9]),
+    "sums": ([1.0], [1, -1]),
+    "butter": signal.butter(5, 0.3),
+    "fifteen": (np.arange(16) / 99, [3, 0.1]),
+}
+
+
+def long_lines(n):
+    """Lines on which states of a filter meet soon, late or never."""
+    r = np.random.default_rng(51)
+    t = np.arange(n)
+    noise = r.normal(size=n)
+    return {
+        "noise": noise,
+        "quiet": np.where((t // 5000) % 2, 0, noise),
+        "steps": np.repeat(r.integers(-9, 9, n // 700 + 1), 700)[:n] * 1.0,
+        "even": np.full(n, 0.7),
+        "nan": np.where(t == 2 * n // 3, np.nan, noise),
+        "zeros": np.where(t % 9000 < 4000, -0.0, 0.0),
+    }
+
+
+@pytest.mark.parametrize("n", [60, 1000, 70_001])
+@pytest.mark.parametrize("name", [*CASCADES, *RECURSIONS])
+def test_long_lines(name, n):
+    """A line on its own, whole or in parts, and a few lines."""
+    if name in CASCADES:
+        runs = lambda x, axis=-1: (signal.sosfilt(CASCADES[name], x, axis), signal.sosfiltfilt(CASCADES[name], x, axis))
+    else:
+        runs = lambda x, axis=-1: (signal.lfilter(*RECURSIONS[name], x, axis), signal.filtfilt(*RECURSIONS[name], x, axis))
+    for x in long_lines(n).values():
+        check(lambda: runs(x))
+        check(lambda: runs(x[::-2]))
+    noise = np.random.default_rng(52).normal(size=(5, n))
+    for lines in (2, 3, 5):
+        check(lambda: runs(noise[:lines]))
+        check(lambda: runs(noise[:lines].T, 0))
+
+
+@pytest.mark.parametrize("dtype", ["f4", "i2", "u1", "?", "f8"])
+def test_filters_of_other_numbers(dtype):
+    x = (np.random.default_rng(53).normal(size=(3, 5000)) * 90).astype(dtype)
+    for y in (x, x[0], x[:, ::3], x.T):
+        for axis in range(y.ndim):
+            check(lambda: (signal.sosfilt(SOS, y, axis), signal.sosfiltfilt(SOS, y, axis) if min(y.shape) > 40 else None))
+            check(lambda: (signal.lfilter([1, 0.2], [1, -0.5], y, axis), signal.lfilter([1, 2], [1, 3], y, axis) if dtype != "?" else None))
+            check(lambda: signal.sosfilt(SOS.astype("f4"), y, axis))
+
+
+@pytest.mark.parametrize("name", ["quick", "slow", "odd"])
+def test_states_of_long_lines(name):
+    sos = CASCADES[name]
+    for lines in (1, 2, 9):
+        x = np.random.default_rng(54).normal(size=(lines, 60_000))
+        start = np.random.default_rng(55).normal(size=(len(sos), lines, 2))
+        check(lambda: signal.sosfilt(sos, x, zi=start))
+        check(lambda: signal.sosfilt(sos, x[:, :50], zi=start))
+
+
+@pytest.mark.parametrize("up, down", [(1, 1), (2, 1), (1, 3), (3, 2), (160, 441), (441, 160), (7, 1000)])
+def test_resample_few_lines(up, down):
+    r = np.random.default_rng(56)
+    for n in (5, 300, 9000, 100_000):
+        for lines in (1, 2, 3, 11):
+            x = r.normal(size=(lines, n))
+            h = r.normal(size=min(20 * max(up, down) + 1, 3 * n))
+            check(lambda: (signal.upfirdn(h, x, up, down), signal.upfirdn(h[:3], x.T, up, down, axis=0)))
+        check(lambda: signal.upfirdn(h, x[0], up, down))
+
+
+@pytest.mark.parametrize("dtype", ["f8", "f4"])
+@pytest.mark.parametrize("mode", ["reflect", "constant", "nearest", "mirror", "wrap"])
+def test_means_of_few_lines(mode, dtype):
+    r = np.random.default_rng(57)
+    for n in (1030, 9001, 50_000):
+        for lines in (1, 2, 9):
+            x = r.normal(size=(lines, n)).astype(dtype)
+            for size, origin in ((2, 0), (5, 2), (1024, -7), (3 * n if n < 2000 else 900, 0)):
+                check(lambda: ndi.uniform_filter1d(x, size, mode=mode, cval=0.3 if dtype == "f8" else 0.5, origin=origin))
+                check(lambda: _same(ndi.uniform_filter1d, x, size, mode=mode, origin=origin))
 
 
 SECTIONS = [signal.butter(n, 0.2, output="sos") for n in (1, 4, 5, 8)]

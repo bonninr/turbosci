@@ -490,6 +490,7 @@ PYBIND11_MODULE(_core, m) {
   turbosci::lent = capsule.get_pointer<const turbo::Api>();
   if (turbosci::lent->version < turbo::Api::kVersion) throw py::import_error("turbosci needs a newer turbonum");
   turbosci::add_image(m);
+  turbosci::add_filters(m);
   turbosci::add_lines(m);
   turbosci::add_steps(m);
   turbosci::add_near(m);

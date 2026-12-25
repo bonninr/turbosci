@@ -8,6 +8,7 @@ namespace py = pybind11;
 
 namespace turbosci {
 
+void add_filters(py::module_& m);
 void add_lines(py::module_& m);
 
 }  // namespace turbosci

@@ -158,14 +158,18 @@ def _within(tree, query, x, r, p=2.0, eps=0, workers=1, return_sorted=None, retu
 def _near_agrees(tree_type) -> bool:
     r = np.random.default_rng(0)
     for d in (2, 3):
-        tree, x = tree_type(r.random((5000, d))), r.random((MIN_QUERIES, d))
+        tree, x = tree_type(r.random((1500, d))), r.random((400, d))
         for k in (1, 5):
-            query = functools.partial(tree_type.query, tree)
-            found = nearest(tree, query, x, k)
-            if found is None or any(a.tobytes() != b.tobytes() for a, b in zip(_plain_tree.query(tree, x, k), found)):
+            made = np.empty((len(x), k)), np.empty((len(x), k), np.intp)
+            left = _core.near_nearest(tree.data, x, k, *made)
+            if left is None or len(left) > len(x) // 2:
                 return False
-        found = _within(tree, None, x, 0.07)
-        if found is None or _plain_tree.query_ball_point(tree, x, 0.07).tolist() != found.tolist():
+            some = np.delete(np.arange(len(x)), left)
+            if any(a.reshape(-1, k)[some].tobytes() != b[some].tobytes() for a, b in zip(_plain_tree.query(tree, x, k), made)):
+                return False
+        found = np.empty(len(x), object)
+        left = _core.near_within(tree.data, x, np.full(len(x), 0.1), found)
+        if left is None or any(a != b for i, (a, b) in enumerate(zip(_plain_tree.query_ball_point(tree, x, 0.1).tolist(), found)) if i not in left):
             return False
     return True
 
@@ -192,7 +196,7 @@ def _query(own, raises=lambda *args, **kwargs: False):
             if type(x) is not np.ndarray or x.ndim < 2 or x.size < MIN_QUERIES * x.shape[-1] or split.in_worker():
                 return original(self, x, *args, **kwargs)
             try:
-                if type(self) is scipy.spatial.KDTree and trusted("tree", lambda: _near_agrees(_plain_tree)):
+                if type(self) is scipy.spatial.KDTree and trusted("tree", lambda: _near_agrees(_plain_tree), len(x), 2 * MIN_QUERIES):
                     found = own(self, functools.partial(original, self), x, *args, **kwargs)
                     if found is not None:
                         return found

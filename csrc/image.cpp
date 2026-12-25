@@ -280,10 +280,20 @@ class Along {
     of<T>().window(taps, 2, highest(), count * width, to);
   }
 
-  // Running means over the lines, eight side by side.
+  // Running means over the lines, eight side by side if they fit in the cache
+  // and there are enough of them. A line on its own waits for its sums.
   void means() {
-    const i64 length = f_.before + n_ + f_.after, groups = (outer_ + kLanes - 1) / kLanes;
-    ranges(groups, parts(groups, outer_ * n_), [&](i64 lo, i64 hi) {
+    const i64 length = f_.before + n_ + f_.after, groups = (outer_ + kLanes - 1) / kLanes, size = outer_ * n_;
+    const i64 threads = std::max<i64>(1, std::min<i64>(api().threads(), size >> 14));
+    const auto turns = [&](i64 tasks) { return (tasks + threads - 1) / threads; };
+    if (length > 8192 || 4 * turns(groups) > turns(outer_)) {
+      ranges(outer_, parts(outer_, size), [&](i64 lo, i64 hi) {
+        const auto held = in_place_ ? room<T>(n_) : nullptr;
+        for (i64 o = lo; o < hi; ++o) mean_of(x_ + o * n_, held.get(), out_ + o * n_);
+      });
+      return;
+    }
+    ranges(groups, parts(groups, size), [&](i64 lo, i64 hi) {
       const auto held = room<double>(length * kLanes);
       const auto spare = room<T>(n_);
       double* first = held.get() + f_.before * kLanes;
@@ -301,6 +311,36 @@ class Along {
         of<T>().scatter(held.get(), n_, to);
       }
     });
+  }
+  // Of one line; `held` has room for it if the results overwrite it.
+  void mean_of(const T* line, T* held, T* out) const {
+    if (held) {
+      std::memcpy(held, line, static_cast<std::size_t>(n_) * sizeof(T));
+      line = held;
+    }
+    const auto at = [&](i64 i) {
+      const i64 from = reached(i, n_, f_.mode);
+      return from < 0 ? value_ : line[from];
+    };
+    double sum = 0.0;
+    for (i64 k = 0; k < f_.size; ++k) sum += static_cast<double>(at(k - f_.before));
+    const auto size = static_cast<double>(f_.size);
+    out[0] = static_cast<T>(sum / size);
+    constexpr i64 kBlock = 256;
+    // Result i takes number i + after in and i - 1 - before out.
+    const i64 low = f_.before + 1, high = n_ - f_.after;
+    for (i64 i = 1; i < n_;) {
+      if (i >= low && i < high) {
+        sum = of<T>().running_line(sum, line + i + f_.after, line + i - 1 - f_.before, size, high - i, out + i);
+        i = high;
+        continue;
+      }
+      const i64 count = std::min(kBlock, (i < low && low < high ? low : n_) - i);
+      T add[kBlock], drop[kBlock];
+      for (i64 j = 0; j < count; ++j) add[j] = at(i + j + f_.after), drop[j] = at(i + j - 1 - f_.before);
+      sum = of<T>().running_line(sum, add, drop, size, count, out + i);
+      i += count;
+    }
   }
   void extend_lanes(double* first) const {
     const auto fill = [&](i64 i) {

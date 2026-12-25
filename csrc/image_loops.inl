@@ -1,4 +1,6 @@
 // See image_loops.h. TURBOSCI_LOOPS is the name of the table to define.
+#include <utility>
+
 #include "image_loops.h"
 #include "pack.h"
 
@@ -292,6 +294,23 @@ void running(double* lines, i64 size, i64 n) {
   }
 }
 
+template <class T>
+double running_line(double sum, const T* add, const T* drop, double size, i64 n, T* out) {
+  // Differences and quotients in vectors: only the sum itself goes one by one.
+  constexpr i64 kBlock = 256;
+  alignas(64) double held[kBlock];
+  const Real by = Real::all(size);
+  for (i64 i = 0; i < n; i += kBlock) {
+    const i64 count = n - i < kBlock ? n - i : kBlock, whole = count / 8 * 8;
+    for (i64 j = 0; j < whole; j += 8) (load8(add + i + j) - load8(drop + i + j)).store(held + j);
+    for (i64 j = whole; j < count; ++j) held[j] = static_cast<double>(add[i + j]) - static_cast<double>(drop[i + j]);
+    for (i64 j = 0; j < count; ++j) held[j] = sum += held[j];
+    for (i64 j = 0; j < whole; j += 8) store8(Real::load(held + j) / by, out + i + j);
+    for (i64 j = whole; j < count; ++j) out[i + j] = static_cast<T>(held[j] / size);
+  }
+  return sum;
+}
+
 void spline(double* c, i64 n, const double* poles, const double* powers, int count, double gain, Edge edge) {
   const auto at = [c](i64 i) TURBO_LAMBDA { return Real::load(c + i * kLanes); };
   const auto put = [c](const Real& x, i64 i) TURBO_LAMBDA { x.store(c + i * kLanes); };
@@ -392,6 +411,170 @@ void recursive(const double* b, const double* a, i64 terms, double* lines, i64 n
     return y;
   });
   for (i64 k = 0; k < last; ++k) z[k].store(state + k * kLanes);
+}
+
+// A number through one section.
+TURBO_INLINE double through(const double* c, double* z, double x) {
+  const double y = c[0] * x + z[0];
+  z[0] = c[1] * x - c[4] * y + z[1];
+  z[1] = c[2] * x - c[5] * y;
+  return y;
+}
+
+void sections_plain(const double* sos, i64 count, const double* x, i64 xs, double* y, i64 ys, i64 n, double* state) {
+  for (i64 i = 0; i < n; ++i) {
+    double v = x[i * xs];
+    for (i64 s = 0; s < count; ++s) v = through(sos + 6 * s, state + 2 * s, v);
+    y[i * ys] = v;
+  }
+}
+
+void section_alone(const double* c, const double* x, i64 xs, double* y, i64 ys, i64 n, double* state) {
+  double z[2] = {state[0], state[1]};
+  for (i64 i = 0; i < n; ++i) y[i * ys] = through(c, z, x[i * xs]);
+  state[0] = z[0], state[1] = z[1];
+}
+
+#if defined(__GNUC__)
+typedef double Two __attribute__((vector_size(16)));
+
+// Every section is one number behind the one before it, so that none waits for
+// another and two of them fit into a register. Then a number takes as long as
+// the four operations of one section that wait for each other.
+template <int kPairs, int kOne>
+void sections_staggered(const double* sos, const double* x, i64 xs, double* y, i64 ys, i64 n, double* state) {
+  constexpr int kCount = 2 * kPairs + kOne, kLate = kCount - 1;
+  if (n < 2 * kCount) return sections_plain(sos, kCount, x, xs, y, ys, n, state);
+  // The first numbers, up to where each section has to be.
+  double made[kCount], line[kCount];  // what each section made last
+  for (int i = 0; i < kLate; ++i) line[i] = x[i * xs];
+  for (int s = 0; s < kCount; ++s) {
+    for (int i = 0; i < kLate - s; ++i) line[i] = through(sos + 6 * s, state + 2 * s, line[i]);
+    made[s] = s < kLate ? line[kLate - s - 1] : 0.0;
+  }
+  Two z0[kPairs], z1[kPairs], b0[kPairs], b1[kPairs], b2[kPairs], a1[kPairs], a2[kPairs], v[kPairs];
+  for (int p = 0; p < kPairs; ++p) {
+    const double *c = sos + 12 * p, *d = c + 6, *z = state + 4 * p;
+    z0[p] = Two{z[0], z[2]}, z1[p] = Two{z[1], z[3]}, v[p] = Two{made[2 * p], made[2 * p + 1]};
+    b0[p] = Two{c[0], d[0]}, b1[p] = Two{c[1], d[1]}, b2[p] = Two{c[2], d[2]}, a1[p] = Two{c[4], d[4]}, a2[p] = Two{c[5], d[5]};
+  }
+  double one[2] = {state[2 * kCount - 2], state[2 * kCount - 1]}, last = 0.0;
+  const double* of_one = sos + 6 * (kCount - 1);
+  for (i64 i = kLate; i < n; ++i) {
+    Two in[kPairs];
+    in[0] = __builtin_shufflevector(Two{x[i * xs], 0.0}, v[0], 0, 2);
+    for (int p = 1; p < kPairs; ++p) in[p] = __builtin_shufflevector(v[p - 1], v[p], 1, 2);
+    if constexpr (kOne) last = through(of_one, one, v[kPairs - 1][1]);
+    for (int p = 0; p < kPairs; ++p) {
+      v[p] = b0[p] * in[p] + z0[p];
+      z0[p] = b1[p] * in[p] - a1[p] * v[p] + z1[p];
+      z1[p] = b2[p] * in[p] - a2[p] * v[p];
+    }
+    if constexpr (kOne) y[(i - kLate) * ys] = last;
+    else y[(i - kLate) * ys] = v[kPairs - 1][1];
+  }
+  for (int p = 0; p < kPairs; ++p) {
+    double* z = state + 4 * p;
+    z[0] = z0[p][0], z[2] = z0[p][1], z[1] = z1[p][0], z[3] = z1[p][1];
+    made[2 * p] = v[p][0], made[2 * p + 1] = v[p][1];
+  }
+  if constexpr (kOne) state[2 * kCount - 2] = one[0], state[2 * kCount - 1] = one[1];
+  // Section s still has its last s numbers to do.
+  for (int s = 1; s < kCount; ++s) {
+    double next = made[s - 1];
+    for (int i = 0; i < s; ++i) {
+      const double in = next;
+      if (i < s - 1) next = line[i];
+      line[i] = through(sos + 6 * s, state + 2 * s, in);
+    }
+  }
+  for (int i = 0; i < kLate; ++i) y[(n - kLate + i) * ys] = line[i];
+}
+
+// kStates of one recursion, two in a register.
+template <int kStates>
+void recursion_of(const double* b, const double* a, const double* x, i64 xs, double* y, i64 ys, i64 n, double* state) {
+  constexpr int kPairs = (kStates + 1) / 2;
+  constexpr bool kOdd = kStates % 2;
+  const Two none = {-0.0, -0.0};  // changes nothing in a sum
+  Two z[kPairs], up[kPairs], down[kPairs];
+  for (int p = 0; p < kPairs; ++p) {
+    const int i = 2 * p;
+    const bool both = i + 1 < kStates;
+    z[p] = Two{state[i], both ? state[i + 1] : 0.0}, up[p] = Two{b[i + 1], both ? b[i + 2] : 0.0}, down[p] = Two{a[i + 1], both ? a[i + 2] : 0.0};
+  }
+  for (i64 i = 0; i < n; ++i) {
+    const double in = x[i * xs], made = z[0][0] + b[0] * in;
+    const Two ins = {in, in}, outs = {made, made};
+    for (int p = 0; p + 1 < kPairs; ++p) z[p] = __builtin_shufflevector(z[p], z[p + 1], 1, 2) + ins * up[p] - outs * down[p];
+    const Two rest = kOdd ? none : __builtin_shufflevector(z[kPairs - 1], none, 1, 2);
+    z[kPairs - 1] = rest + ins * up[kPairs - 1] - outs * down[kPairs - 1];
+    y[i * ys] = made;
+  }
+  for (int k = 0; k < kStates; ++k) state[k] = z[k / 2][k % 2];
+}
+#else
+template <int kPairs, int kOne>
+void sections_staggered(const double* sos, const double* x, i64 xs, double* y, i64 ys, i64 n, double* state) {
+  sections_plain(sos, 2 * kPairs + kOne, x, xs, y, ys, n, state);
+}
+
+template <int kStates>
+void recursion_of(const double* b, const double* a, const double* x, i64 xs, double* y, i64 ys, i64 n, double* state) {
+  double z[kStates + 1];
+  for (int k = 0; k < kStates; ++k) z[k] = state[k];
+  z[kStates] = -0.0;
+  for (i64 i = 0; i < n; ++i) {
+    const double in = x[i * xs], made = z[0] + b[0] * in;
+    for (int k = 0; k < kStates; ++k) z[k] = z[k + 1] + in * b[k + 1] - made * a[k + 1];
+    y[i * ys] = made;
+  }
+  for (int k = 0; k < kStates; ++k) state[k] = z[k];
+}
+#endif
+
+void section_line(const double* sos, i64 count, const double* x, i64 xs, double* y, i64 ys, i64 n, double* state) {
+  switch (count) {
+    case 1: return section_alone(sos, x, xs, y, ys, n, state);
+    case 2: return sections_staggered<1, 0>(sos, x, xs, y, ys, n, state);
+    case 3: return sections_staggered<1, 1>(sos, x, xs, y, ys, n, state);
+    case 4: return sections_staggered<2, 0>(sos, x, xs, y, ys, n, state);
+    case 5: return sections_staggered<2, 1>(sos, x, xs, y, ys, n, state);
+    case 6: return sections_staggered<3, 0>(sos, x, xs, y, ys, n, state);
+    case 7: return sections_staggered<3, 1>(sos, x, xs, y, ys, n, state);
+    case 8: return sections_staggered<4, 0>(sos, x, xs, y, ys, n, state);
+    default: break;
+  }
+  constexpr i64 kBlock = 512;
+  double held[kBlock];
+  for (i64 i = 0; i < n; i += kBlock) {
+    const i64 items = n - i < kBlock ? n - i : kBlock;
+    section_line(sos, 8, x + i * xs, xs, held, 1, items, state);
+    section_line(sos + 48, count - 8, held, 1, y + i * ys, ys, items, state + 16);
+  }
+}
+
+template <int... kStates>
+TURBO_INLINE void recursion_with(i64 states, std::integer_sequence<int, kStates...>, const double* b, const double* a, const double* x, i64 xs,
+                                 double* y, i64 ys, i64 n, double* state) {
+  (void)((states == kStates + 1 && (recursion_of<kStates + 1>(b, a, x, xs, y, ys, n, state), true)) || ...);
+}
+
+void recursive_line(const double* b, const double* a, i64 terms, const double* x, i64 xs, double* y, i64 ys, i64 n, double* state) {
+  recursion_with(terms - 1, std::make_integer_sequence<int, kMostTerms - 1>(), b, a, x, xs, y, ys, n, state);
+}
+
+void resampled_line(const double* line, const double* h, i64 taps, const i64* at, const i64* from, i64 n, double* out) {
+  const auto some = [&](i64 k, auto count) TURBO_LAMBDA {
+    constexpr int kMany = decltype(count)::value;
+    double sum[kMany] = {};
+    for (i64 t = 0; t < taps; ++t)
+      for (int i = 0; i < kMany; ++i) sum[i] += line[at[k + i] + t] * h[from[k + i] + t];
+    for (int i = 0; i < kMany; ++i) out[k + i] = sum[i];
+  };
+  i64 k = 0;
+  for (; k + 6 <= n; k += 6) some(k, std::integral_constant<int, 6>());
+  for (; k < n; ++k) some(k, std::integral_constant<int, 1>());
 }
 
 void resampled(const double* lines, const double* h, i64 taps, const i64* at, const i64* from, i64 n, double* out) {
@@ -612,12 +795,12 @@ void stream(void* to, const void* from, i64 bytes) {
 template <class T>
 constexpr ImageLoops<T> table() {
   return {correlate1d<T>, weighted<T>, extreme<T>, window<T>, doubled<T>, has_nan<T>, is_odd<T>, ranked<T>,
-          moved<T>, gather<T>, scatter<T>, running, affine<T>, zoomed<T>};
+          moved<T>, gather<T>, scatter<T>, running, running_line<T>, affine<T>, zoomed<T>};
 }
 
 }  // namespace
 
 extern const Loops TURBOSCI_LOOPS;
-const Loops TURBOSCI_LOOPS = {table<double>(), table<float>(), bytes, spline, sections, recursive, resampled, exponents, add_part, stream, TURBOSCI_NAME};
+const Loops TURBOSCI_LOOPS = {table<double>(), table<float>(), bytes, spline, sections, recursive, section_line, recursive_line, resampled, resampled_line, exponents, add_part, stream, TURBOSCI_NAME};
 
 }  // namespace turbosci

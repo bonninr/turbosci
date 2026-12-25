@@ -24,17 +24,22 @@ MIN_FFT = 1 << 18
 MIN_LINES = 1 << 10
 
 
+def _doubles(*arrays) -> bool:
+    """Whether scipy works with float64 for these."""
+    return all(plain(x) and x.dtype.itemsize <= 8 for x in arrays) and np.result_type(*arrays) == np.float64
+
+
 def _filter(name, given, x, axis):
     """The four filters with our own loops on all cores, or None."""
-    if type(x) is not np.ndarray or x.dtype != np.float64 or x.size < MIN_LINES or not x.flags.c_contiguous or not x.flags.aligned:
-        return None
     if type(axis) is not int or not -x.ndim <= axis < x.ndim:
         return None
     axis, twice, apart = axis % x.ndim, name.endswith("filtfilt"), name.startswith("sos")
+    if twice and x.dtype != np.float64:  # the ends of its lines are turned around in its own type
+        return None
     start, edge = None, 0
     if apart:
         b, a = given[0], None
-        if type(b) is not np.ndarray or b.dtype != np.float64 or b.ndim != 2 or b.shape[1] != 6 or not len(b) or not (b[:, 3] == 1).all():
+        if type(b) is not np.ndarray or b.ndim != 2 or b.shape[1] != 6 or not len(b) or not _doubles(b, x) or not (b[:, 3] == 1).all():
             return None
         if twice:
             taps = 2 * len(b) + 1 - min((b[:, 2] == 0).sum(), (b[:, 5] == 0).sum())
@@ -42,7 +47,7 @@ def _filter(name, given, x, axis):
     else:
         b, a = (np.atleast_1d(c) for c in given)
         taps = max(b.size, a.size)
-        if not all(plain(c) and c.ndim == 1 and c.size and c.dtype.itemsize <= 8 for c in (b, a)) or a.size < 2 or taps > MOST_TERMS or not a[0]:
+        if not all(c.ndim == 1 and c.size for c in (b, a)) or a.size < 2 or taps > MOST_TERMS or not _doubles(b, a, x) or not a[0]:
             return None
         if twice:
             start = _signaltools.lfilter_zi(b, a)
@@ -55,43 +60,66 @@ def _filter(name, given, x, axis):
         if x.shape[axis] <= edge:
             return None
     made = np.empty((*x.shape[:axis], *x.shape[axis + 1 :], x.shape[axis]) if apart else x.shape)
-    if not _core.line_filter(np.ascontiguousarray(b), a, start, edge, x, axis, apart, made):
+    if not _core.line_filter(np.ascontiguousarray(b, np.float64), a, start, edge, np.ascontiguousarray(x, np.float64), axis, apart, made):
         return None
     return np.moveaxis(made, -1, axis) if apart else made
 
 
-def _filter_agrees(function) -> bool:
-    r, name = np.random.default_rng(0), function.__name__
-    x = r.normal(size=(41, 99))
-    if name.startswith("sos"):
-        given = [(scipy.signal.butter(n, 0.2, output="sos"),) for n in (2, 5, 6)]
-    else:
-        given = [([1.0, 0.3], [2.0, -0.5, 0.2, 0.1]), ([0.2, 0.1, 0.4], [1.0, -0.4])]
-    return all(function(*c, x, axis=axis).tobytes() == _filter(name, c, x, axis).tobytes() for c in given for axis in (0, 1))
+def _sections_agree(function) -> bool:
+    """Lines side by side, and one line for each number of sections."""
+    r = np.random.default_rng(0)
+    for lines, count in ((9, 3), *((1, count) for count in range(1, 9))):
+        sos, x, state = r.normal(size=(count, 6)) / 4, r.normal(size=(lines, 70)), r.normal(size=(lines, count, 2))
+        sos[:, 3] = 1
+        y, after = x.copy(), state.copy()
+        function(sos, x, state)
+        if not _core.line_filter_on(sos, y, after) or x.tobytes() != y.tobytes() or state.tobytes() != after.tobytes():
+            return False
+    return True
+
+
+def _recursion_agrees() -> bool:
+    function = _signaltools._sigtools._linear_filter
+    r = np.random.default_rng(0)
+    for lines, terms in ((9, 3), (9, 6), *((1, terms) for terms in (2, 3, 4, 5, 9))):
+        b, a, x = r.normal(size=terms), np.append(1, r.normal(size=terms - 1) / 4), r.normal(size=(lines, 70))
+        made = np.empty_like(x)
+        if not _core.line_filter(b, a, None, 0, x, 1, False, made) or function(b, a, x, 1).tobytes() != made.tobytes():
+            return False
+    return True
 
 
 def _channels(original):
     """lfilter(b, a, x), sosfilt(sos, x) and the like without a state."""
-    before = {"lfilter": 2, "filtfilt": 2, "sosfilt": 1, "sosfiltfilt": 1}[original.__name__]
+    name = original.__name__
+    before = {"lfilter": 2, "filtfilt": 2, "sosfilt": 1, "sosfiltfilt": 1}[name]
     # Rows that pay for the preparations of a call.
-    least = 64 if original.__name__.endswith("filtfilt") else 1
+    least = 64 if name.endswith("filtfilt") else 1
+    # Of these scipy's own C code is quick for a few numbers.
+    few = MIN_LINES if name == "lfilter" else 1
 
     def wrapper(*args, **kwargs):
-        if len(args) in (before + 1, before + 2) and set(kwargs) <= ({"axis"} if len(args) == before + 1 else set()):
-            x, axis = args[before], args[before + 1] if len(args) == before + 2 else kwargs.get("axis", -1)
-            if trusted(original.__name__, lambda: _filter_agrees(original)):
-                found = _filter(original.__name__, args[:before], x, axis)
-                if found is not None:
-                    return found
-            other = other_axis(x, axis)
-            if other is not None:
-                axis %= x.ndim
-                found = rows(lambda part: original(*args[:before], part, axis=axis), x, other, least)
-                if found is not None:
-                    return found
+        x = args[before] if len(args) > before else None
+        if not plain(x) or x.size < few or len(args) > before + 2 or kwargs and (len(args) > before + 1 or set(kwargs) != {"axis"}):
+            return original(*args, **kwargs)
+        axis = args[before + 1] if len(args) == before + 2 else kwargs.get("axis", -1)
+        kind, same = ("sections", lambda: _sections_agree(_scipys_sosfilt)) if before == 1 else ("recursion", _recursion_agrees)
+        if trusted(kind, same, x.size, 1 << 15):
+            found = _filter(name, args[:before], x, axis)
+            if found is not None:
+                return found
+        other = other_axis(x, axis)
+        if other is not None:
+            axis %= x.ndim
+            found = rows(lambda part: original(*args[:before], part, axis=axis), x, other, least)
+            if found is not None:
+                return found
         return original(*args, **kwargs)
 
     return wrapper
+
+
+_scipys_sosfilt = _signaltools._sosfilt
 
 
 def _remembered(original):
@@ -119,9 +147,9 @@ def _remembered(original):
 def _upfirdn_apply(original):
     def agrees():
         r = np.random.default_rng(0)
-        for axis, up, down in ((0, 3, 2), (1, 3, 2), (1, 1, 4), (1, 5, 1)):
-            x, h = r.normal(size=(37, 45)), r.normal(size=7 * up)
-            shape = [37, 45]
+        for lines, axis, up, down in ((17, 0, 3, 2), (17, 1, 5, 1), (1, 1, 1, 4), (2, 0, 5, 1)):
+            x, h = r.normal(size=(45, lines) if axis == 0 else (lines, 45)), r.normal(size=7 * up)
+            shape = list(x.shape)
             shape[axis] = _upfirdn._output_len(7 * up, shape[axis], up, down)
             made = [np.zeros(shape), np.zeros(shape)]
             original(x, h, made[0], up, down, axis, 0, 0.0)
@@ -130,7 +158,7 @@ def _upfirdn_apply(original):
         return True
 
     def wrapper(x, h, out, up, down, axis, mode, cval):
-        if x.dtype == np.float64 == out.dtype and out.size >= MIN_LINES and mode == 0 and cval == 0 and trusted("upfirdn", agrees):
+        if x.dtype == np.float64 == out.dtype and out.size >= MIN_LINES and mode == 0 and cval == 0 and trusted("upfirdn", agrees, x.size * h.size // up, 1 << 18):
             if _core.line_resample(x, h, out, up, down, axis):
                 return None
         if x.ndim > 1 and out.size >= MIN_ITEMS:
@@ -154,16 +182,8 @@ def _sosfilt(original):
     def fits(*arrays):
         return all(plain(x) and x.dtype == np.float64 and x.flags.carray for x in arrays[1:]) and plain(arrays[0]) and arrays[0].dtype == np.float64
 
-    def agrees():
-        r = np.random.default_rng(0)
-        sos, x, state = r.normal(size=(2, 6)) / 4, r.normal(size=(9, 99)), r.normal(size=(9, 2, 2))
-        sos[:, 3] = 1
-        y, after = x.copy(), state.copy()
-        original(sos, x, state)
-        return _core.line_filter_on(sos, y, after) and x.tobytes() == y.tobytes() and state.tobytes() == after.tobytes()
-
     def wrapper(sos, x, zi):
-        if fits(sos, x, zi) and x.size >= MIN_LINES and trusted("sections", agrees):
+        if fits(sos, x, zi) and trusted("sections", lambda: _sections_agree(original), x.size, 1 << 15):
             if _core.line_filter_on(np.ascontiguousarray(sos), x, zi):
                 return None
         return original(sos, x, zi)
@@ -184,7 +204,7 @@ def _median(image, size):
 
 
 def _median_agrees(function) -> bool:
-    x = np.random.default_rng(0).normal(size=(33, 143))
+    x = np.random.default_rng(0).normal(size=(17, 71))
     return all(function(y, size).tobytes() == _median(y, size).tobytes() for y in (x, x.astype("f4")) for size in (np.array([3, 3]), np.array([5, 3])))
 
 
@@ -193,7 +213,7 @@ class _Sigtools(Module):
         """Rows with those around them; past the edges there are zeros."""
         function = self._original._medfilt2d
         found = _median(image, size)
-        if found is not None and trusted("medfilt2d", lambda: _median_agrees(function)):
+        if found is not None and trusted("medfilt2d", lambda: _median_agrees(function), image.size, 1 << 14):
             return found
         if plain(image) and image.ndim == 2 and image.size >= MIN_ITEMS and size.shape == (2,) and size.min() > 0:
             n, reach = len(image), int(size[0]) // 2
@@ -251,7 +271,7 @@ class _Fft(Module):
 
     def _workers_agree(self):
         """Lines shared among the workers of scipy's C code against one."""
-        x = np.random.default_rng(0).normal(size=(LANES * _workers(), 420))
+        x = np.random.default_rng(0).normal(size=(LANES * _workers(), 60))
         for axis, y in ((1, x), (0, x.T)):
             made = [np.empty(y.shape, complex) for _ in range(2)]
             for out, workers in zip(made, (1, _workers())):

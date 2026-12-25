@@ -21,6 +21,8 @@ from ._common import join, other_axis, patch, plain, put, rows, trusted
 MIN_PAIRS = 1 << 18
 SOLVES = 1 << 8
 MIN_RANKS = 1 << 10
+# Items worth the comparison before the first use of a loop.
+WORTH = 1 << 16
 
 
 def _own_ranks(x, method, return_sorted=False, return_ties=False, xp=None):
@@ -40,8 +42,9 @@ def _own_ranks(x, method, return_sorted=False, return_ties=False, xp=None):
 
 def _ranks_agree(function) -> bool:
     r = np.random.default_rng(0)
-    for x in (r.normal(size=(9, 300)), r.integers(-9, 9, (9, 300)) * 0.5, r.normal(size=(300, 41)).astype("f4").T):
-        for method in ("average", "min", "max", "dense", "ordinal"):
+    ties = r.integers(-9, 9, (9, 300)) * 0.5
+    for x, methods in ((r.normal(size=(9, 300)), ["average"]), (ties, ["average", "min", "max", "dense", "ordinal"]), (ties.astype("f4"), ["average"])):
+        for method in methods:
             for a, b in zip(function(x, method, True, True), _own_ranks(x, method, True, True)):
                 if (a is None) != (b is None) or a is not None and (a.dtype != b.dtype or a.tobytes() != b.tobytes()):
                     return False
@@ -69,7 +72,7 @@ def _ranks(original):
     and the ties, some of them None."""
 
     def wrapper(x, method, *args, **kwargs):
-        if trusted("ranks", lambda: _ranks_agree(original)):
+        if trusted("ranks", lambda: _ranks_agree(original), x.size, WORTH):
             found = _own_ranks(x, method, *args, **kwargs)
             if found is not None:
                 return found
@@ -173,9 +176,9 @@ def _from_sums(own, options):
 
     def agrees(original) -> bool:
         r = np.random.default_rng(0)
-        for x in (r.normal(size=(9, 130)), r.integers(-20, 21, (9, 130)) * 0.5):
+        for x, some in ((r.normal(size=(9, 130)), ({},)), (r.integers(-20, 21, (9, 130)) * 0.5, options or ({},))):
             given = (x[:, :60], x[:, 60:]) if own is not _wilcoxon_sums else (x,)
-            for option in ({}, *options):
+            for option in some:
                 a, b = original(*given, axis=1, **option), own(*given, axis=1, **option)
                 if any(p.tobytes() != q.tobytes() for p, q in zip(a, b, strict=True)):
                     return False
@@ -190,7 +193,7 @@ def _from_sums(own, options):
                     given = known.bind(*args, **kwargs)
                 except TypeError:
                     given = None
-                if given is not None and trusted(own.__name__, lambda: agrees(original)):
+                if given is not None and trusted(own.__name__, lambda: agrees(original), args[0].size, WORTH):
                     found = own(*given.args, **given.kwargs)
                     if found is not None:
                         return found

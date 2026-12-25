@@ -81,19 +81,20 @@ struct Shape {
   i64 blocks() const { return inner == 1 ? (outer + kLanes - 1) / kLanes : outer * ((inner + 4 * kLanes - 1) / (4 * kLanes)); }
 };
 
-// Block b of the lines of x, kLanes of them side by side in every group: number
-// i of group g is at to + (g * length + i) * kLanes.
+// Numbers `first` ... of the lines of x that block b has, `count` of them,
+// kLanes lines side by side in every group: number i of group g is at
+// to + (g * length + i - first) * kLanes.
 template <class T>
-void read_lines(const T* x, const Shape& s, i64 b, double* to, i64 length) {
+void read_lines(const T* x, const Shape& s, i64 b, double* to, i64 length, i64 first, i64 count) {
   if (s.inner == 1) {
     const T* from[kLanes];
-    for (i64 l = 0; l < kLanes; ++l) from[l] = x + std::min(b * kLanes + l, s.outer - 1) * s.n;  // the last line again
-    of<T>().gather(from, s.n, to);
+    for (i64 l = 0; l < kLanes; ++l) from[l] = x + std::min(b * kLanes + l, s.outer - 1) * s.n + first;  // the last line again
+    of<T>().gather(from, count, to);
     return;
   }
   const i64 width = s.together(), across = (s.inner + width - 1) / width, c = b % across * width, items = std::min(width, s.inner - c);
-  const T* from = x + b / across * s.n * s.inner + c;
-  for (i64 i = 0; i < s.n; ++i, from += s.inner)
+  const T* from = x + (b / across * s.n + first) * s.inner + c;
+  for (i64 i = 0; i < count; ++i, from += s.inner)
     for (i64 g = 0; g * kLanes < items; ++g) {
       double* line = to + (g * length + i) * kLanes;
       const i64 left = std::min(kLanes, items - g * kLanes);
@@ -103,6 +104,10 @@ void read_lines(const T* x, const Shape& s, i64 b, double* to, i64 length) {
         for (i64 l = 0; l < kLanes; ++l) line[l] = l < left ? static_cast<double>(from[g * kLanes + l]) : 0.0;
     }
 }
+template <class T>
+void read_lines(const T* x, const Shape& s, i64 b, double* to, i64 length) {
+  read_lines(x, s, b, to, length, 0, s.n);
+}
 
 // How many groups block b has.
 inline i64 groups(const Shape& s, i64 b) {
@@ -111,42 +116,67 @@ inline i64 groups(const Shape& s, i64 b) {
   return (std::min(width, s.inner - b % across * width) + kLanes - 1) / kLanes;
 }
 
-// The way back for results of the same shape.
+// The way back for results of the same shape. `spare` has room for `count`
+// numbers of kLanes lines, or is the row before it goes past the caches.
 template <class T>
-void write_lines(const double* from, i64 length, const Shape& s, i64 b, T* x, const RowOut<T>* past, T* spare) {
+void write_lines(const double* from, i64 length, const Shape& s, i64 b, T* x, const RowOut<T>* past, T* spare, i64 first, i64 count) {
   if (s.inner == 1) {
     T* to[kLanes];
     const i64 used = std::min(kLanes, s.outer - b * kLanes);
-    for (i64 l = 0; l < kLanes; ++l) to[l] = l < used && !past ? x + (b * kLanes + l) * s.n : spare + l * s.n;
-    of<T>().scatter(from, s.n, to);
+    for (i64 l = 0; l < kLanes; ++l) to[l] = l < used && !past ? x + (b * kLanes + l) * s.n + first : spare + l * count;
+    of<T>().scatter(from, count, to);
     if (past)
-      for (i64 l = 0; l < used; ++l) past->put(spare + l * s.n, x + (b * kLanes + l) * s.n);
+      for (i64 l = 0; l < used; ++l) past->put(spare + l * count, x + (b * kLanes + l) * s.n);
     return;
   }
   const i64 width = s.together(), across = (s.inner + width - 1) / width, c = b % across * width, items = std::min(width, s.inner - c);
-  T* to = x + b / across * s.n * s.inner + c;
-  for (i64 i = 0; i < s.n; ++i, to += s.inner)
+  T* to = x + (b / across * s.n + first) * s.inner + c;
+  for (i64 i = 0; i < count; ++i, to += s.inner)
     for (i64 g = 0; g * kLanes < items; ++g) {
       const double* line = from + (g * length + i) * kLanes;
       const i64 left = std::min(kLanes, items - g * kLanes);
       for (i64 l = 0; l < left; ++l) to[g * kLanes + l] = static_cast<T>(line[l]);
     }
 }
+template <class T>
+void write_lines(const double* from, i64 length, const Shape& s, i64 b, T* x, const RowOut<T>* past, T* spare) {
+  write_lines(from, length, s, b, x, past, spare, 0, s.n);
+}
+
+// The lines of block b where all lines of s lie next to each other as rows:
+// f(group, the numbers of the rows for its lanes, how many there are).
+template <class F>
+void each_group(const Shape& s, i64 b, F&& f) {
+  const i64 width = s.together(), across = (s.inner + width - 1) / width;
+  const i64 start = s.inner == 1 ? b * kLanes : b / across * s.inner + b % across * width;
+  const i64 end = s.inner == 1 ? s.outer : (b / across + 1) * s.inner;
+  for (i64 g = 0; g < groups(s, b); ++g) f(g, start + g * kLanes, std::min(kLanes, end - start - g * kLanes));
+}
 
 // Lines of n results each next to the other, whatever the axis of x was.
 template <class T>
-void write_rows(const double* from, i64 length, i64 n, const Shape& s, i64 b, T* x, const RowOut<T>* past, T* spare) {
-  const i64 width = s.together(), across = (s.inner + width - 1) / width;
-  const i64 first = s.inner == 1 ? b * kLanes : b / across * s.inner + b % across * width;
-  const i64 end = s.inner == 1 ? s.outer : (b / across + 1) * s.inner;
-  for (i64 g = 0; g < groups(s, b); ++g) {
+void write_rows(const double* from, i64 length, i64 n, const Shape& s, i64 b, T* x, const RowOut<T>* past, T* spare, i64 first, i64 count) {
+  each_group(s, b, [&](i64 g, i64 row, i64 used) {
     T* to[kLanes];
-    const i64 at = first + g * kLanes, used = std::min(kLanes, end - at);
-    for (i64 l = 0; l < kLanes; ++l) to[l] = l < used && !past ? x + (at + l) * n : spare + l * n;
-    of<T>().scatter(from + g * length * kLanes, n, to);
+    for (i64 l = 0; l < kLanes; ++l) to[l] = l < used && !past ? x + (row + l) * n + first : spare + l * count;
+    of<T>().scatter(from + g * length * kLanes, count, to);
     if (past)
-      for (i64 l = 0; l < used; ++l) past->put(spare + l * n, x + (at + l) * n);
-  }
+      for (i64 l = 0; l < used; ++l) past->put(spare + l * count, x + (row + l) * n);
+  });
+}
+template <class T>
+void write_rows(const double* from, i64 length, i64 n, const Shape& s, i64 b, T* x, const RowOut<T>* past, T* spare) {
+  write_rows(from, length, n, s, b, x, past, spare, 0, n);
+}
+
+// And from there.
+template <class T>
+void read_rows(const T* x, i64 n, const Shape& s, i64 b, double* to, i64 length, i64 first, i64 count) {
+  each_group(s, b, [&](i64 g, i64 row, i64 used) {
+    const T* from[kLanes];
+    for (i64 l = 0; l < kLanes; ++l) from[l] = x + (row + std::min(l, used - 1)) * n + first;
+    of<T>().gather(from, count, to + g * length * kLanes);
+  });
 }
 
 }  // namespace turbosci

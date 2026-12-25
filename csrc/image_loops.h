@@ -66,6 +66,8 @@ struct ImageLoops {
   void (*scatter)(const double* lines, i64 n, T* const* x);
   // A running mean over `size` numbers of the lines, in place.
   void (*running)(double* lines, i64 size, i64 n);
+  // The same for one line: sum += add[i] - drop[i]; out[i] = sum / size
+  double (*running_line)(double sum, const T* add, const T* drop, double size, i64 n, T* out);
   // Interpolate points lo ... of a row, four at a time, and return the first
   // that is left: near an edge, or among the last few of n.
   i64 (*affine)(const T* image, const i64* shape, const i64* step, int axes, int order, const Places&, i64 lo, i64 n, T* out);
@@ -90,9 +92,14 @@ struct Loops {
   void (*sections)(const double* sos, i64 count, double* lines, i64 n, bool back, double* state);
   // The same for one recursion with terms - 1 states a line.
   void (*recursive)(const double* b, const double* a, i64 terms, double* lines, i64 n, bool back, double* state);
+  // The same two for one line of n numbers from x to y, which may be the same
+  // place, with these steps between the numbers.
+  void (*section_line)(const double* sos, i64 count, const double* x, i64 xs, double* y, i64 ys, i64 n, double* state);
+  void (*recursive_line)(const double* b, const double* a, i64 terms, const double* x, i64 xs, double* y, i64 ys, i64 n, double* state);
   // Resamples lines side by side: the sums of `taps` numbers from place at[k]
   // on times those of h from from[k] on.
   void (*resampled)(const double* lines, const double* h, i64 taps, const i64* at, const i64* from, i64 n, double* out);
+  void (*resampled_line)(const double* line, const double* h, i64 taps, const i64* at, const i64* from, i64 n, double* out);
   // -|x - place|^2 / 2 for n places of d coordinates, those of a kind `step`
   // apart, and sum += value * (part * norm).
   void (*exponents)(const double* x, const double* places, i64 d, i64 step, i64 n, double* out);

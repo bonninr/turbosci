@@ -338,27 +338,27 @@ class _Image(Module):
         turn, move = np.array([[0.8, 0.3], [-0.2, 0.9]]), np.array([3.1, 4.7])
         spots = np.random.default_rng(1).uniform(-9, 40, (2, 9, 41))
 
-        def run(x, own, order, mode, mapped):
-            out = np.empty((9, 41), x.dtype)
+        def run(x, own, order, mode, mapped, narrow):
+            out = np.empty((9, 41), "f" if narrow else x.dtype)
             given = (None, None, spots) if mapped else (turn, move, None)
             if own:
                 return out if _core.image_transform(x, *given, out, order, mode, 0.5, 0) else None
             self._original.geometric_transform(x, None, given[2], given[0], given[1], out, order, mode, 0.5, 0, None, None)
             return out
 
-        return _agrees(run, itertools.product((1, 3), range(6), (False, True)))
+        return _agrees(run, itertools.product((1, 3), range(6), (False, True), (False, True)))
 
     def _zoom_agrees(self):
         zoom, shift = np.array([0.83, 1.21]), np.array([-2.3, 1.7])
 
-        def run(x, own, order, mode, grid):
-            out = np.empty((25, 41), x.dtype)
+        def run(x, own, order, mode, grid, narrow):
+            out = np.empty((25, 41), "f" if narrow else x.dtype)
             if own:
                 return out if _core.image_zoom(x, zoom, shift, out, order, mode, 0.5, 0, grid) else None
             self._original.zoom_shift(x, zoom, shift, out, order, mode, 0.5, 0, grid)
             return out
 
-        return _agrees(run, itertools.product((1, 3), range(6), (False, True)))
+        return _agrees(run, itertools.product((1, 3), range(6), (False, True), (False, True)))
 
     def zoom_shift(self, input, zoom, shift, output, order, mode, cval, *after):
         """The shift is added to the row number first, so it can stand for the

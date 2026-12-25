@@ -1044,6 +1044,32 @@ struct Transform {
   }
 };
 
+// f(T{}) for the type of x where the results are of that type too, or are
+// rounded to float in the end.
+template <class F>
+bool typed_from(const py::array& x, const py::array& out, F&& f) {
+  if (is_type<double>(x) && (is_type<double>(out) || is_type<float>(out))) return f(double{});
+  if (is_type<float>(x) && is_type<float>(out)) return f(float{});
+  return false;
+}
+template <class T>
+class RowTo {
+ public:
+  RowTo(py::array& out, void* data, i64 n, bool past) : narrow_(out.itemsize() != static_cast<py::ssize_t>(sizeof(T))), data_(data), made_(n, past || narrow_), row_(narrow_ ? made_.at(nullptr) : nullptr) {}
+  T* at(i64 first) const { return narrow_ ? row_ : made_.at(static_cast<T*>(data_) + first); }
+  void done(i64 first, i64 count) const {
+    if (!narrow_) return made_.done(static_cast<T*>(data_) + first);
+    float* to = static_cast<float*>(data_) + first;
+    for (i64 k = 0; k < count; ++k) to[k] = static_cast<float>(row_[k]);
+  }
+
+ private:
+  bool narrow_;
+  void* data_;
+  RowOut<T> made_;
+  T* row_;
+};
+
 bool prepare(Transform& t, const py::array& x, const py::array& out, int order, int mode, double value) {
   if (!plain(x) || !plain(out) || !out.writeable() || overlap(x, out)) return false;
   if (x.ndim() < 2 || x.ndim() > kMostAxes || (order != 1 && order != 3) || mode < 0 || mode > kGridWrap) return false;
@@ -1107,16 +1133,16 @@ bool transform(const py::array& x, const py::object& matrix, const py::object& s
     if (m.ndim() != 2 || m.shape(0) != t.axes || m.shape(1) != out.ndim() || s.size() != t.axes) return false;
   }
   const i64 size = out.size(), width = out.ndim();
-  return typed(x, out, [&](auto zero) {
+  return typed_from(x, out, [&](auto zero) {
     using T = decltype(zero);
     const auto* from = static_cast<const T*>(x.data());
-    auto* to = static_cast<T*>(out.mutable_data());
+    void* to = out.mutable_data();
     std::vector<i64> shape = shape_of(out);
     py::gil_scoped_release nogil;
     const bool past = c.size() == 0 && goes_past(size * static_cast<i64>(sizeof(T)) * 2);
     std::atomic<bool> wild{false};
     ranges(rows, parts(rows, size * (order == 3 ? 4 : 1)), [&](i64 lo, i64 hi) {
-      const RowOut<T> made(n, past);
+      const RowTo<T> made(out, to, n, past);
       Places p = all;
       for (i64 r = lo; r < hi && !wild; ++r) {
         const i64 count = std::min(n, size - r * n);
@@ -1133,7 +1159,7 @@ bool transform(const py::array& x, const py::object& matrix, const py::object& s
             p.step[a] = by[width - 1];
           }
         }
-        T* row = made.at(to + r * n);
+        T* row = made.at(r * n);
         for (i64 j = 0; j < count;) {
           j = of<T>().affine(from, t.shape, t.step, t.axes, order, p, j, count, row);
           for (const i64 end = std::min(j + 4, count); j < end; ++j) {
@@ -1146,7 +1172,7 @@ bool transform(const py::array& x, const py::object& matrix, const py::object& s
             row[j] = static_cast<T>(t.point(from, at));
           }
         }
-        made.done(to + r * n);
+        made.done(r * n, count);
       }
     });
     return !wild;
@@ -1207,19 +1233,19 @@ bool zoom(const py::array& x, const py::object& zooms, const py::object& shifts,
     first[static_cast<std::size_t>(k)] = apart ? -1 : place[0];
   }
   const Taps taps{first.data(), weight.data(), n};
-  return typed(x, out, [&](auto zero) {
+  return typed_from(x, out, [&](auto zero) {
     using T = decltype(zero);
     const auto* from = static_cast<const T*>(x.data());
-    auto* to = static_cast<T*>(out.mutable_data());
+    void* to = out.mutable_data();
     py::gil_scoped_release nogil;
     const i64 size = rows * n;
     const bool past = goes_past((size + x.size()) * static_cast<i64>(sizeof(T)));
     ranges(rows, parts(rows, size * (order == 3 ? 4 : 1)), [&](i64 lo, i64 hi) {
-      const RowOut<T> made(n, past);
+      const RowTo<T> made(out, to, n, past);
       for (i64 r = lo; r < hi; ++r) {
         i64 at[2] = {r, 0};
         if (t.axes == 3) at[0] = r / axis[1].count, at[1] = r % axis[1].count;
-        T* row = made.at(to + r * n);
+        T* row = made.at(r * n);
         i64 place[kMostAxes][4];
         double w[kMostAxes][4];
         bool outside = false;
@@ -1230,7 +1256,7 @@ bool zoom(const py::array& x, const py::object& zooms, const py::object& shifts,
         }
         if (outside) {
           std::fill_n(row, n, static_cast<T>(value));
-          made.done(to + r * n);
+          made.done(r * n, n);
           continue;
         }
         i64 starts[16], count = 0;
@@ -1259,7 +1285,7 @@ bool zoom(const py::array& x, const py::object& zooms, const py::object& shifts,
             row[j] = static_cast<T>(t.sum(from, place, w));
           }
         }
-        made.done(to + r * n);
+        made.done(r * n, n);
       }
     });
     return true;

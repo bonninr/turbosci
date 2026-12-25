@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import functools
+import math
 from bisect import bisect
 
 import numpy as np
@@ -27,6 +28,9 @@ MIN_WORK = 1 << 22
 MIN_QUERIES = 1 << 12
 # The most neighbours of a query in our own grid.
 MOST_NEAR = 32
+# Pairs of points for our own way through two trees, and the most axes there.
+MIN_PAIRS = 1 << 20
+MOST_AXES = 8
 
 
 def _known(metric, kwargs) -> bool:
@@ -175,7 +179,76 @@ def _near_agrees(tree_type) -> bool:
 
 
 _plain_tree = scipy.spatial.cKDTree
-_PLAIN = {name: getattr(_plain_tree, name) for name in ("query", "query_ball_point")}
+_PLAIN = {name: getattr(_plain_tree, name) for name in ("query", "query_ball_point", "count_neighbors", "query_pairs")}
+
+
+def _state(tree):
+    """The nodes of a tree, its points, their order and its bounds."""
+    nodes, points, _, _, _, high, low, order, *_ = _plain_tree.__getstate__(tree)
+    return nodes.tobytes(), points, order, low, high
+
+
+def _is_open(tree) -> bool:
+    return isinstance(tree, _plain_tree) and tree.boxsize is None and 1 <= tree.m <= MOST_AXES and tree.n > 0
+
+
+def _counted(a, b, r, cumulative):
+    """How many pairs are within each distance, or None."""
+    asked = np.array(r, ndmin=1, dtype=np.float64)
+    if asked.ndim > 1 or not asked.size or not (asked >= 0).all() or not cumulative and (asked[1:] < asked[:-1]).any():
+        return None
+    each, first, back = np.unique(asked, return_index=True, return_inverse=True)
+    squares = np.array([v if v == np.inf else math.pow(v, 2.0) for v in each.tolist()])
+    counts = np.empty(each.size + 1, np.intp)
+    state = _state(a)
+    if not np.isfinite(squares[each < np.inf]).all() or not _core.count_pairs(state, state if b is a else _state(b), squares, cumulative, counts):
+        return None
+    made = np.zeros(back.shape, np.intp)
+    if cumulative:
+        made[...] = counts[back]
+    else:
+        made[first] = counts[back][first]
+    return made if np.ndim(r) else int(made[0])
+
+
+def _pairs_agree() -> bool:
+    r = np.random.default_rng(0)
+    for d in (2, 3, 5):
+        x, y = r.random((500, d)), r.integers(0, 6, (300, d)) / 5
+        a, b = _plain_tree(x), _plain_tree(y, leafsize=5)
+        for cumulative in (True, False):
+            far = [0.1, 0.2, 0.2, 0.6]
+            if _counted(a, b, far, cumulative).tobytes() != _PLAIN["count_neighbors"](a, b, far, cumulative=cumulative).tobytes():
+                return False
+        for tree in (a, b):
+            made = _core.list_pairs(_state(tree), 0.2)
+            if made is None or made.tobytes() != _PLAIN["query_pairs"](tree, 0.2, output_type="ndarray").tobytes():
+                return False
+    return True
+
+
+def _count_neighbors(original):
+    def wrapper(self, other, r, p=2.0, weights=None, cumulative=True):
+        if weights is None and p == 2 and type(cumulative) is bool and _is_open(self) and _is_open(other) and self.m == other.m and self.n * other.n >= MIN_PAIRS:
+            if trusted("pairs", _pairs_agree):
+                found = _counted(self, other, r, cumulative)
+                if found is not None:
+                    return found
+        return original(self, other, r, p, weights, cumulative)
+
+    return wrapper
+
+
+def _query_pairs(original):
+    def wrapper(self, r, p=2.0, eps=0, output_type="set"):
+        if p == 2 and eps == 0 and type(output_type) is str and output_type in ("set", "ndarray") and _is_open(self) and self.n**2 >= MIN_PAIRS:
+            if isinstance(r, (int, float)) and 0 <= r < 1e150 and trusted("pairs", _pairs_agree):
+                found = _core.list_pairs(_state(self), float(r))
+                if found is not None:
+                    return found if output_type == "ndarray" else set(zip(*found.T.tolist(), strict=True)) if len(found) else set()
+        return original(self, r, p, eps, output_type)
+
+    return wrapper
 
 
 def _overflows(tree, x, r=None, p=2.0, *_, **__) -> bool:
@@ -230,3 +303,5 @@ def install():
     patch(scipy.spatial.KDTree, "query_ball_point", _query(_within, _overflows))
     _put_method("query", _query(nearest, tree_type=_plain_tree))
     _put_method("query_ball_point", _query(_within, _overflows, _plain_tree))
+    _put_method("count_neighbors", _count_neighbors)
+    _put_method("query_pairs", _query_pairs)

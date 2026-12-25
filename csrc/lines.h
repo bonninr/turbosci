@@ -17,5 +17,10 @@ void add_tree(py::module_& m);
 void add_ode(py::module_& m);
 void add_fit(py::module_& m);
 void add_smirnov(py::module_& m);
+void add_smooth(py::module_& m);
+void add_sparse(py::module_& m);
+void add_graph(py::module_& m);
+void add_mesh(py::module_& m);
+void add_pairs(py::module_& m);
 
 }  // namespace turbosci

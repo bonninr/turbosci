@@ -566,6 +566,11 @@ PYBIND11_MODULE(_core, m) {
   turbosci::add_ode(m);
   turbosci::add_fit(m);
   turbosci::add_smirnov(m);
+  turbosci::add_smooth(m);
+  turbosci::add_sparse(m);
+  turbosci::add_graph(m);
+  turbosci::add_mesh(m);
+  turbosci::add_pairs(m);
   turbosci::add_lines(m);
   turbosci::add_steps(m);
   turbosci::add_near(m);

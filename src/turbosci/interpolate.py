@@ -2,20 +2,28 @@
 from __future__ import annotations
 
 import copy
+import math
 
 import numpy as np
 import scipy.interpolate
+import scipy.interpolate._bsplines as _bsplines
+import scipy.linalg.cython_lapack as _lapack
 import scipy.spatial
-from scipy.interpolate import interp1d
+from scipy.interpolate import BSpline, interp1d
+from scipy.optimize import minimize_scalar
 from turbonum import split, threads
 
 from . import _core, distance
-from ._common import MIN_ITEMS, patch, plain, trusted
+from ._common import MIN_ITEMS, patch, plain, put, trusted
 
 MIN_QUERIES = 1 << 12
 MIN_LOOKUPS = 1 << 13
 # The most axes of a grid in our own loop.
 MOST_AXES = 6
+# Points to be found in a triangulation, and its axes.
+MIN_PLACES = 1 << 9
+MOST_MESH_AXES = 8
+_EPS = float(np.finfo(np.float64).eps)
 
 
 def _straight(self, x_new):
@@ -130,7 +138,141 @@ def _nearest(original):
     return wrapper
 
 
+def _mesh(tri):
+    return tri.equations, tri.transform, tri.neighbors, tri.min_bound, tri.max_bound, tri.paraboloid_scale, tri.paraboloid_shift
+
+
+def _fits(tri, x) -> bool:
+    return type(x) is np.ndarray and x.dtype.kind == "f" and x.dtype.itemsize <= 8 and x.ndim >= 2 and x.shape[-1] == tri.ndim <= MOST_MESH_AXES and x.size >= MIN_PLACES * x.shape[-1]
+
+
+def _places(tri, x, tol):
+    """Delaunay.find_simplex with our own walk, or None."""
+    eps = 100 * _EPS if tol is None else float(tol)
+    rows = np.ascontiguousarray(x.reshape(-1, x.shape[-1]), dtype=np.float64)
+    made = np.empty(len(rows), np.intc)
+    return made.reshape(x.shape[:-1]) if _core.find_simplices(*_mesh(tri), eps, math.sqrt(eps), rows, made) else None
+
+
+def _try_mesh():
+    """Points, and places in between, on edges and outside."""
+    r = np.random.default_rng(0)
+    for d in (2, 3):
+        points = np.concatenate([r.random((60, d)), r.integers(0, 4, (30, d)) / 3])
+        yield scipy.spatial.Delaunay(np.unique(points, axis=0)), np.concatenate([r.random((800, d)) * 1.2 - 0.1, points, (points[:-1] + points[1:]) / 2])
+
+
+def _find_simplex(original):
+    def agrees():
+        return all(original(tri, x).tobytes() == _places(tri, x, None).tobytes() for tri, x in _try_mesh())
+
+    def wrapper(self, xi, bruteforce=False, tol=None):
+        if bruteforce is False and _fits(self, xi) and (tol is None or type(tol) is float and tol >= 0) and trusted("find_simplex", agrees):
+            found = _places(self, xi, tol)
+            if found is not None:
+                return found
+        return original(self, xi, bruteforce, tol)
+
+    return wrapper
+
+
+def _on_mesh(self, xi, tolerance):
+    values = self.values
+    if type(values) is not np.ndarray or values.dtype != np.float64 or values.ndim != 2 or not values.flags.c_contiguous or type(xi) is not np.ndarray or xi.dtype != np.float64 or not xi.flags.c_contiguous:
+        return None
+    made = np.empty((len(xi), values.shape[1]))
+    done = _core.on_mesh(*_mesh(self.tri), 100 * _EPS * float(tolerance), math.sqrt(_EPS), xi, self.tri.simplices, values, float(self.fill_value), made)
+    return made if done else None
+
+
+def _linear_nd(original):
+    def agrees():
+        for tri, x in _try_mesh():
+            for shape in ((), (3,)):
+                line = scipy.interpolate.LinearNDInterpolator(tri, np.random.default_rng(1).normal(size=(len(tri.points), *shape)))
+                if np.asarray(original(line, x)).tobytes() != _on_mesh(line, x, 1.0).tobytes():
+                    return False
+        return True
+
+    def wrapper(self, xi, simplex_tolerance=1.0):
+        if _fits(self.tri, xi) and trusted("on_mesh", agrees):
+            found = _on_mesh(self, xi, simplex_tolerance)
+            if found is not None:
+                return found
+        return original(self, xi, simplex_tolerance)
+
+    return wrapper
+
+
+class _Undone(Exception):
+    """scipy is to do the work."""
+
+
+def _smooth(x, y, w, lam):
+    """The smoothing spline of a line of numbers, or None."""
+    n = x.size
+    x, y = np.ascontiguousarray(x), np.ascontiguousarray(y)
+    w = np.ones(n) if w is None else np.ascontiguousarray(w)
+    if not (np.isfinite(x).all() and np.isfinite(y).all() and np.isfinite(w).all() and (x[1:] > x[:-1]).all() and (w > 0).all()):
+        return None
+    t = np.r_[[x[0]] * 3, x, [x[-1]] * 3]
+    design = BSpline.design_matrix(x, t, 3)
+    first = np.minimum(np.arange(n), n - 2)
+    if design.indices.size != 4 * n or not (design.indices.reshape(n, 4) == first[:, None] + np.arange(4)).all():
+        return None
+    bands = _core.Smoothing(x, y, w, design.data, _lapack.__pyx_capi__["dgbsv"], _lapack.__pyx_capi__["dpbtrf"])
+
+    def criterion(lam):
+        found = bands.at(lam)
+        if found is None:
+            raise _Undone
+        rest, trace = found
+        return np.linalg.norm(rest) ** 2 / n / (1 - np.float64(trace) / n) ** 2
+
+    if lam is None:
+        try:
+            best = minimize_scalar(criterion, bounds=(0, n), method="Bounded")
+        except _Undone:
+            return None
+        if not best.success:
+            return None
+        lam = best.x
+    c = bands.coefficients(lam)
+    if c is None:
+        return None
+    c0, c1, cm0, cm1 = c[0:1], c[1:2], c[-1:-2:-1], c[-2:-3:-1]
+    c = np.r_[c0 * (t[5] + t[4] - 2 * t[3]) + c1, c0 * (t[5] - t[3]) + c1, c[1:-1], cm0 * (t[-4] - t[-6]) + cm1, cm0 * (2 * t[-4] - t[-5] - t[-6]) + cm1]
+    return BSpline.construct_fast(t, c, 3, axis=0)
+
+
+def _smoothing_spline(original):
+    def agrees():
+        r = np.random.default_rng(0)
+        x = np.sort(r.random(40)) * 7
+        y = np.sin(x) + r.normal(0, 0.2, 40)
+        for given in ((None, None), (r.random(40) + 0.5, None), (None, 0.7)):
+            a, b = original(x, y, *given), _smooth(x, y, *given)
+            if b is None or a.t.tobytes() != b.t.tobytes() or a.c.tobytes() != b.c.tobytes():
+                return False
+        return True
+
+    def wrapper(x, y, w=None, lam=None, *, axis=0):
+        lines = all(type(v) is np.ndarray and v.ndim == 1 and v.dtype == np.float64 for v in ((x, y) if w is None else (x, y, w)))
+        if lines and x.size == y.size >= 16 and (w is None or w.size == x.size) and type(axis) is int and axis in (0, -1):
+            if (lam is None or type(lam) in (float, int, np.float64) and lam >= 0) and trusted("smoothing", agrees):
+                found = _smooth(x, y, w, lam)
+                if found is not None:
+                    return found
+        return original(x, y, w, lam, axis=axis)
+
+    return wrapper
+
+
 def install():
+    patch(_bsplines, "make_smoothing_spline", _smoothing_spline)
+    put(scipy.interpolate, "make_smoothing_spline", _bsplines.make_smoothing_spline)
+    patch(scipy.spatial.Delaunay, "find_simplex", _find_simplex)
+    patch(scipy.interpolate.LinearNDInterpolator, "_evaluate_double", _linear_nd)
     patch(interp1d, "_evaluate", _evaluate)
     patch(scipy.interpolate.RegularGridInterpolator, "__call__", _grid)
     patch(scipy.interpolate.NearestNDInterpolator, "__call__", _nearest)

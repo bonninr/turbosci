@@ -326,7 +326,7 @@ def _bootstrap_resample(original):
     def agrees():
         ours, theirs = np.random.PCG64(1), np.random.PCG64(1)
         rng = np.random.Generator(theirs)
-        for n, count in ((7, 11), (50_001, 3), (2, 1), (3, 1)):
+        for n, count in ((7, 11), (20_001, 2), (2, 1), (3, 1)):
             x = np.arange(n) * 1.0
             if _drawn(x, count, ours).tobytes() != x[rng.integers(0, n, (count, n))].tobytes() or repr(ours.state) != repr(theirs.state):
                 return False

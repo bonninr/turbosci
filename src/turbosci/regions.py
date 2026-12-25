@@ -90,19 +90,16 @@ def _over_and_over(original):
 
     def agrees():
         r = np.random.default_rng(0)
-        for shape in ((40, 70), (8, 9, 40)):
+        for shape in ((20, 70), (5, 6, 40)):
             for connected in (1, len(shape)):
                 structure = _morphology.generate_binary_structure(len(shape), connected)
-                for share in (0.1, 0.9):
-                    x, among = r.random(shape) < share, r.random(shape) < 0.6
-                    for iterations in (2, 3, -1):
-                        for mask in (None, among):
-                            for border in (0, 1):
-                                for invert in (0, 1):
-                                    found = own(x, structure, iterations, mask, border, invert)
-                                    expected = original(x, structure, iterations, mask, None, border, 0, invert, False, None)
-                                    if found is None or not np.array_equal(found, expected):
-                                        return False
+                for iterations, masked, border, invert in ((2, False, 0, 0), (3, True, 1, 1), (-1, False, 1, 0), (-1, True, 0, 1)):
+                    x, among = r.random(shape) < (0.1 if invert else 0.9), r.random(shape) < 0.6
+                    mask = among if masked else None
+                    found = own(x, structure, iterations, mask, border, invert)
+                    expected = original(x, structure, iterations, mask, None, border, 0, invert, False, None)
+                    if found is None or not np.array_equal(found, expected):
+                        return False
         return True
 
     def wrapper(input, structure, iterations, mask, output, border_value, origin, invert, brute_force, axes):

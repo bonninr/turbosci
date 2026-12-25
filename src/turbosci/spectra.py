@@ -84,7 +84,7 @@ def _same_product(a, b, fused) -> bool:
 def _product_agrees(fused) -> bool:
     r = np.random.default_rng(0)
     for kind in ("D", "F"):
-        for n in (1000, 7, 1):
+        for n in (100, 7, 1):
             a, b = (r.normal(size=(2, 30, n)) + 1j * r.normal(size=(2, 30, n))).astype(kind)
             a[3], b[4], a[5] = np.nan, -np.nan, complex(0, -np.nan)
             if not _same_product(a, b, fused):

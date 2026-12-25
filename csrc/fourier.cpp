@@ -909,7 +909,12 @@ bool segments(const py::array& x, const py::array_t<double, py::array::c_style>&
         }
       });
     };
-    ranges(lines, apart ? 1 : parts(lines, lines * count * 12 * n, kShare), [&](i64 lo, i64 hi) {
+    if (apart) {
+      const Held held(bins * count);
+      for (i64 line = 0; line < lines; ++line) whole(line, held.get());
+      return right;
+    }
+    ranges(lines, parts(lines, lines * count * 12 * n, kShare), [&](i64 lo, i64 hi) {
       const auto held = room<double>(bins * count);
       for (i64 line = lo; line < hi; ++line) whole(line, held.get());
     });

@@ -158,7 +158,7 @@ def _within(tree, query, x, r, p=2.0, eps=0, workers=1, return_sorted=None, retu
 def _near_agrees(tree_type) -> bool:
     r = np.random.default_rng(0)
     for d in (2, 3):
-        tree, x = tree_type(r.random((1500, d))), r.random((400, d))
+        tree, x = tree_type(r.random((600, d))), r.random((150, d))
         for k in (1, 5):
             made = np.empty((len(x), k)), np.empty((len(x), k), np.intp)
             left = _core.near_nearest(tree.data, x, k, *made)

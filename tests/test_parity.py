@@ -6,6 +6,7 @@ import pickle
 import platform
 import subprocess
 import sys
+import threading
 import warnings
 import weakref
 
@@ -1796,6 +1797,28 @@ def test_sums_of_a_window():
         assert segments._all(x) is all(x)
     with pytest.raises(ValueError):
         segments._all(np.ones((100, 2), bool))
+
+
+def test_threads_that_end():
+    """Each keeps memory for its next task and gives it back in the end."""
+    x = np.random.default_rng(29).normal(size=(60, 5000))
+    jobs = [lambda: ndi.gaussian_filter1d(x, 2, axis=0), lambda: signal.welch(x, nperseg=512)[1], lambda: ndi.median_filter(x, 3), lambda: fft.rfft(x, axis=0)]
+    expected = [job() for job in jobs]
+    turbosci.install()
+    try:
+        for turn in range(6):
+            found = [None] * 12
+
+            def work(k):
+                found[k] = [job() for job in jobs[k % 4 :] + jobs[: k % 4]]
+
+            workers = [threading.Thread(target=work, args=(k,)) for k in range(len(found))]
+            [one.start() for one in workers]
+            [one.join() for one in workers]
+            for k, made in enumerate(found):
+                assert all(a.tobytes() == b.tobytes() for a, b in zip(made, expected[k % 4 :] + expected[: k % 4]))
+    finally:
+        turbosci.uninstall()
 
 
 def test_uninstall():

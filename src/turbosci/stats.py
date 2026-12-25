@@ -21,6 +21,7 @@ from ._common import join, other_axis, patch, plain, put, rows, trusted
 MIN_PAIRS = 1 << 18
 SOLVES = 1 << 8
 MIN_RANKS = 1 << 10
+MIN_MOMENTS = 1 << 10
 # Items worth the comparison before the first use of a loop.
 WORTH = 1 << 16
 
@@ -264,7 +265,41 @@ class _Estimate:
         return estimate
 
 
+def _own_moment(a, order, axis, center):
+    """The moment, or None where scipy is to work it out, or to warn."""
+    out = np.empty(a.shape[:axis] + a.shape[axis + 1 :])
+    return out if _core.central_moment(a, axis, center, float(order), out) == 0 else None
+
+
+def _moment(original):
+    """skew and kurtosis are made of these."""
+
+    def agrees():
+        x = np.random.default_rng(0).normal(size=(5, 7, 300)) + 0.1
+        for axis in range(3):
+            y = np.moveaxis(x, 2, axis).copy()
+            center = np.mean(y, axis=axis, keepdims=True)
+            for order in (2, 3, 4):
+                own = _own_moment(y, order, axis, center)
+                if own is None or own.tobytes() != original(y, order, axis, center=center).tobytes():
+                    return False
+        return True
+
+    def wrapper(a, order, axis, *, center=None, xp=None):
+        if center is not None and type(a) is np.ndarray and type(center) is np.ndarray and a.dtype == np.float64 == center.dtype and a.size >= MIN_MOMENTS:
+            if type(order) is int and 2 <= order <= 8 and type(axis) is int and -a.ndim <= axis < a.ndim and a.flags.c_contiguous:
+                axis = axis % a.ndim
+                if center.shape == (*a.shape[:axis], 1, *a.shape[axis + 1 :]) and trusted("moments", agrees, a.size, WORTH):
+                    found = _own_moment(a, order, axis, center)
+                    if found is not None:
+                        return found
+        return original(a, order, axis, center=center, xp=xp)
+
+    return wrapper
+
+
 def install():
+    patch(_stats_py, "_moment", _moment)
     patch(scipy.stats, "rankdata", _rankdata)
     for name, make in TESTS.items():
         patch(scipy.stats, name, make)

@@ -3,6 +3,7 @@
 
 #include "image_loops.h"
 #include "pack.h"
+#include "fourier_loops.inl"
 
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
@@ -801,6 +802,6 @@ constexpr ImageLoops<T> table() {
 }  // namespace
 
 extern const Loops TURBOSCI_LOOPS;
-const Loops TURBOSCI_LOOPS = {table<double>(), table<float>(), bytes, spline, sections, recursive, section_line, recursive_line, resampled, resampled_line, exponents, add_part, stream, TURBOSCI_NAME};
+const Loops TURBOSCI_LOOPS = {table<double>(), table<float>(), bytes, spline, sections, recursive, section_line, recursive_line, resampled, resampled_line, exponents, add_part, stream, kFourier, TURBOSCI_NAME};
 
 }  // namespace turbosci

@@ -9,6 +9,9 @@ the formulas, the coefficients and the order of the sums of these works:
   Copyright (c) 2024, SciPy
 - scipy.spatial, scipy.interpolate, scipy.signal and scipy.stats (the other
   files): the order of the sums.
+- ducc (csrc/fourier*), which scipy.fft is made of: the factors of a length,
+  the roots of unity and the sums of each factor.
+  Copyright (C) 2010-2024 Max-Planck-Society, by Martin Reinecke
 - Boost.Math (csrc/special.inl): the coefficients of psi between 1 and 2.
   (C) Copyright John Maddock 2006.
 
@@ -47,6 +50,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 The part by Peter J. Verveer has the same three conditions, with "the name of
 the author" in the third.
+
+ducc has the license of scipy, with "the copyright holder" in the third
+condition.
 
 Boost.Math has this license:
 

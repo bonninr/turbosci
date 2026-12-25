@@ -77,6 +77,40 @@ struct ImageLoops {
                 const Taps&, i64 lo, i64 n, T* out);
 };
 
+// One factor of a Fourier transform: l1 * radix * ido numbers, with the roots of
+// unity for all but the first of the ido.
+struct FourierPass {
+  int radix;
+  i64 l1, ido;
+  const double* roots;
+};
+
+// Root k of `count` is low[k & mask] * high[k >> shift], for k <= count / 2.
+struct FourierRoots {
+  const double *low, *high;
+  i64 count, mask, shift;
+};
+
+// Fourier transforms of `ways` lines side by side, with room for as many
+// numbers in a and b. The results are in the one that is returned.
+struct FourierLoops {
+  i64 ways;
+  double* (*complex)(const FourierPass* passes, int count, bool ahead, double* a, double* b);
+  double* (*real)(const FourierPass* passes, int count, bool ahead, double* a, double* b);
+  // Between the transform of n real numbers and that of n / 2 complex ones.
+  void (*split)(const double* from, i64 half, const double* roots, double* to);
+  void (*joined)(const double* from, i64 half, const double* roots, double* to);
+  // From lines with a step between the numbers, and back to them times a
+  // factor: false where a result is not finite.
+  void (*read)(const double* const* x, i64 step, i64 n, double* to);
+  void (*read_pairs)(const double* const* x, i64 step, i64 n, bool conjugate, double* to);
+  bool (*write)(const double* from, i64 n, double factor, double* const* x, i64 step);
+  bool (*write_pairs)(const double* from, i64 n, double factor, bool conjugate, double* const* x, i64 step);
+  // Number j of line first + k times root j * (first + k), to 2 * (k + apart * j).
+  // Root 0 changes nothing but the sign of zeros, and only if `all`.
+  void (*twist)(const double* from, i64 n, i64 first, i64 lines, const FourierRoots&, bool ahead, bool all, double* to, i64 apart);
+};
+
 struct Loops {
   ImageLoops<double> d;
   ImageLoops<float> f;
@@ -106,6 +140,7 @@ struct Loops {
   void (*add_part)(const double* part, double value, double norm, i64 n, double* sum);
   // Copies whole cache lines past the caches; `to` starts one.
   void (*stream)(void* to, const void* from, i64 bytes);
+  FourierLoops fourier;
   const char* name;
 };
 

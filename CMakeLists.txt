@@ -14,7 +14,7 @@ if(NOT pybind11_DIR)
 endif()
 find_package(pybind11 CONFIG REQUIRED)
 
-pybind11_add_module(_core csrc/kernels.cpp csrc/image.cpp csrc/filters.cpp csrc/lines.cpp csrc/steps.cpp csrc/near.cpp csrc/special.cpp
+pybind11_add_module(_core csrc/kernels.cpp csrc/image.cpp csrc/filters.cpp csrc/fourier.cpp csrc/moments.cpp csrc/lines.cpp csrc/steps.cpp csrc/near.cpp csrc/special.cpp
                     csrc/image_basic.cpp)
 target_link_libraries(_core PRIVATE Python::NumPy)
 target_compile_definitions(_core PRIVATE NPY_NO_DEPRECATED_API=NPY_2_0_API_VERSION)

@@ -1,4 +1,5 @@
 """Every accelerated call against scipy itself, bit for bit."""
+import itertools
 import os
 import platform
 import subprocess
@@ -37,7 +38,10 @@ LEAST = {
     "spectra.MIN_SIZE": 1 << 10,
     "spectra.SLAB": 1 << 14,
     "signal.MIN_FFT": 1 << 16,
+    "signal.MIN_OWN_FFT": 1,
+    "segments.MIN_SEGMENTS": 1,
     "stats.MIN_PAIRS": 1 << 16,
+    "stats.MIN_MOMENTS": 1,
     "_common.PATIENT": False,
 }
 
@@ -579,6 +583,185 @@ def test_fft(shape, dtype):
         check(lambda: _overwritten(fft.ifft, x + 0j))
 
 
+def _smooth(least, most, factors):
+    def rest(n):
+        for p in factors:
+            while n % p == 0:
+                n //= p
+        return n
+
+    return [n for n in range(least, most) if rest(n) == 1]
+
+
+TRANSFORMS = _smooth(2, 130, (2, 3, 5, 7, 11)) + [13, 26, 243, 300, 343, 700, 1000, 1008, 1024, 1100, 1210, 2002, 2048, 3125, 4096, 5005, 9900, 10_000, 10_240, 10_290, 11_000, 14_641, 16_384, 19_683, 20_480, 22_000]
+
+
+@pytest.mark.parametrize("n", TRANSFORMS)
+def test_transforms_of_a_length(n):
+    r = np.random.default_rng(61)
+    for lines in (1, 2, 5) if n < 5000 else (2,):
+        z = r.normal(size=(lines, n)) + 1j * r.normal(size=(lines, n))
+        for x in (z, z.T, z[0]):
+            axis = int(x.shape[0] != n) if x.ndim > 1 else 0
+            check(lambda: (fft.fft(x, axis=axis), fft.ifft(x, axis=axis), fft.fft(x.real, axis=axis), fft.ifft(x.real.copy(), axis=axis, norm="ortho")))
+            check(lambda: (fft.rfft(x.real, axis=axis), fft.ihfft(x.imag.copy(), axis=axis)))
+            check(lambda: (fft.irfft(x, n, axis=axis), fft.hfft(x, n, axis=axis, norm="ortho"), fft.irfft(x, n + 1, axis=axis)))
+
+
+@pytest.mark.parametrize("n", [100_000, 131_072, 131_250, 161_051, 240_000, 2**17 * 3])
+def test_long_transforms(n):
+    r = np.random.default_rng(62)
+    x = r.normal(size=(2, n))
+    z = x + 1j * r.normal(size=(2, n))
+    for lines in (slice(None), 0):
+        check(lambda: (fft.fft(z[lines]), fft.ifft(z[lines])))
+        check(lambda: (fft.fft(x[lines]), fft.rfft(x[lines]), fft.irfft(z[lines], n)))
+        check(lambda: signal.hilbert(x[lines]))
+    check(lambda: (fft.fft(z[:, ::2]), fft.rfft(x[0, ::-1]), fft.fft(z.T.copy(), axis=0)))
+    check(lambda: _overwritten(lambda y, axis, overwrite_x: fft.fft(y, overwrite_x=overwrite_x), z.copy()))
+
+
+@pytest.mark.parametrize("kind", ["zeros", "infinite", "nan", "huge", "sparse", "even"])
+def test_transforms_of_odd_numbers(kind):
+    r = np.random.default_rng(63)
+    for shape in ((7, 60), (3, 24_000), (131_072,), (12, 10, 14)):
+        x = r.normal(size=shape)
+        if kind == "zeros":
+            x = np.where(x > 0, 0.0, -0.0)
+        elif kind == "infinite":
+            x.flat[5] = np.inf
+        elif kind == "nan":
+            x.flat[-3] = np.nan
+        elif kind == "huge":
+            x *= 1e307
+        elif kind == "sparse":
+            x[..., 1:] = 0
+        else:
+            x[:] = -1.5
+        z = np.empty(shape, complex)
+        z.real, z.imag = x, x[..., ::-1]
+        for f in (fft.fft, fft.ifft, fft.irfft, fft.fftn, fft.irfftn):
+            check(lambda: (f(z), f(z.copy(), overwrite_x=True)))
+        check(lambda: (fft.fft(x), fft.rfft(x), fft.rfftn(x), fft.fft2(x) if x.ndim > 1 else None))
+
+
+@pytest.mark.parametrize("shape", [(6, 7), (7, 6), (8, 9), (64, 50), (45, 81), (1, 12), (12, 1), (2, 2), (12, 10, 14), (5, 6, 7, 8), (210, 330)])
+def test_transforms_over_axes(shape):
+    r = np.random.default_rng(64)
+    x = r.normal(size=shape)
+    z = x + 1j * r.normal(size=shape)
+    d = len(shape)
+    for axes in itertools.chain.from_iterable(itertools.permutations(range(d), k) for k in (1, 2, 3) if k <= d):
+        for y in (z, np.asfortranarray(z)):
+            check(lambda: (fft.fftn(y, axes=axes), fft.ifftn(y, axes=axes), fft.irfftn(y, axes=axes) if shape[axes[-1]] > 1 else None, fft.hfftn(y, axes=axes, norm="ortho") if shape[axes[-1]] > 1 else None))
+            check(lambda: (fft.fftn(y.real, axes=axes), fft.ifftn(y.real.copy(order="K"), axes=axes), fft.rfftn(y.real, axes=axes)))
+            check(lambda: fft.fftn(y.copy(order="K"), axes=axes, overwrite_x=True))
+    check(lambda: (fft.fftn(z, axes=(0, 0)), fft.fftn(z[..., ::-1]), fft.fftn(np.broadcast_to(z, (3, *shape)))))
+
+
+SPECTRA = {
+    "welch": lambda x, axis: signal.welch(x, 100.0, nperseg=64, axis=axis),
+    "welch_default": lambda x, axis: signal.welch(x, axis=axis),
+    "welch_longer": lambda x, axis: signal.welch(x, 3, "boxcar", nperseg=50, noverlap=31, nfft=81, detrend=False, axis=axis),
+    "welch_median": lambda x, axis: signal.welch(x, nperseg=48, average="median", scaling="spectrum", axis=axis),
+    "welch_linear": lambda x, axis: signal.welch(x, nperseg=64, detrend="linear", axis=axis),
+    "welch_sides": lambda x, axis: signal.welch(x, nperseg=64, return_onesided=False, axis=axis),
+    "welch_odd": lambda x, axis: signal.welch(x, nperseg=45, noverlap=0, axis=axis),
+    "welch_prime": lambda x, axis: signal.welch(x, nperseg=61, axis=axis),
+    "welch_long": lambda x, axis: signal.welch(x, nperseg=100_000, axis=axis),
+    "welch_window": lambda x, axis: signal.welch(x, window=np.hamming(40), axis=axis),
+    "csd": lambda x, axis: signal.csd(x, x[::-1] if axis else x + 1, nperseg=64, axis=axis),
+    "csd_same": lambda x, axis: signal.csd(x, x, nperseg=64, axis=axis),
+    "coherence": lambda x, axis: signal.coherence(x, np.cumsum(x, axis=axis), nperseg=30, axis=axis),
+    "periodogram": lambda x, axis: signal.periodogram(x, 10, axis=axis),
+    "periodogram_window": lambda x, axis: signal.periodogram(x, 10, "hann", nfft=2048, axis=axis),
+    "spectrogram": lambda x, axis: signal.spectrogram(x, 100, nperseg=64, axis=axis),
+    "spectrogram_default": lambda x, axis: signal.spectrogram(x, axis=axis),
+    "spectrogram_spectrum": lambda x, axis: signal.spectrogram(x, 7, ("gaussian", 9), 60, 20, 90, False, scaling="spectrum", axis=axis),
+    "spectrogram_magnitude": lambda x, axis: signal.spectrogram(x, nperseg=33, mode="magnitude", axis=axis),
+    "spectrogram_phase": lambda x, axis: signal.spectrogram(x, nperseg=32, mode="phase", axis=axis),
+    "spectrogram_complex": lambda x, axis: signal.spectrogram(x, nperseg=32, mode="complex", return_onesided=False, axis=axis),
+    "stft": lambda x, axis: signal.stft(x, 16, nperseg=64, axis=axis),
+    "stft_odd": lambda x, axis: signal.stft(x, 16, nperseg=45, noverlap=40, nfft=50, axis=axis),
+    "stft_even": lambda x, axis: signal.stft(x, 16, nperseg=64, boundary="even", axis=axis),
+    "stft_bare": lambda x, axis: signal.stft(x, 16, nperseg=64, boundary=None, padded=False, detrend="constant", axis=axis),
+    "stft_psd": lambda x, axis: signal.stft(x, 16, nperseg=64, scaling="psd", axis=axis),
+    "istft": lambda x, axis: signal.istft(signal.stft(x, 16, nperseg=64, axis=-1)[2], 16, nperseg=64),
+    "slices": lambda x, axis: signal.ShortTimeFFT(np.hanning(33), 10, 50, phase_shift=None).stft(x, axis=axis),
+    "slices_phase": lambda x, axis: signal.ShortTimeFFT(np.hanning(33), 10, 50, mfft=40).stft(x, axis=axis),
+    "slices_edge": lambda x, axis: signal.ShortTimeFFT(np.hanning(32), 7, 50, phase_shift=None).stft_detrend(x, "constant", padding="edge", axis=axis),
+    "slices_squares": lambda x, axis: signal.ShortTimeFFT(np.hanning(32), 7, 50, phase_shift=None, scale_to="psd").spectrogram(x, detr="constant", p0=2, p1=9, axis=axis),
+    "slices_detrend": lambda x, axis: signal.ShortTimeFFT(np.hanning(32), 7, 50, phase_shift=None).spectrogram(x, detr=np.cumsum, axis=axis),
+    "slices_wrong": lambda x, axis: signal.ShortTimeFFT(np.hanning(32), 7, 50, phase_shift=None).stft(x, p0=-90, axis=axis),
+}
+
+
+@pytest.mark.parametrize("data", ["line", "rows", "columns", "fortran", "cube", "gaps", "single", "ints", "complex", "nan", "huge", "constant", "short"])
+@pytest.mark.parametrize("name", SPECTRA)
+def test_spectra(name, data):
+    r = np.random.default_rng(65)
+    x = {
+        "line": lambda: r.normal(size=9000) + 3,
+        "rows": lambda: r.normal(size=(3, 5000)),
+        "columns": lambda: r.normal(size=(3000, 5)),
+        "fortran": lambda: np.asfortranarray(r.normal(size=(130, 700))),
+        "cube": lambda: r.normal(size=(130, 4, 300)),
+        "gaps": lambda: r.normal(size=(280, 3000))[::2, ::-3],
+        "single": lambda: r.normal(size=(140, 2000)).astype("f4"),
+        "ints": lambda: r.integers(-99, 99, (2, 4000)),
+        "complex": lambda: r.normal(size=(140, 900)) + 1j,
+        "nan": lambda: np.where(r.random((130, 1500)) < 1e-4, np.nan, 1.0),
+        "huge": lambda: r.normal(size=4000) * 1e200,
+        "constant": lambda: np.full((130, 1000), 0.7),
+        "short": lambda: r.normal(size=(130, 131)),
+    }[data]()
+    for axis in range(-1, x.ndim - 1) if x.ndim > 1 else (0, -1):
+        check(lambda: SPECTRA[name](x, axis))
+    check(lambda: SPECTRA[name](x.reshape(-1)[:3000], 0))
+
+
+@pytest.mark.parametrize("data", ["plain", "offset", "alike", "constant", "nan", "infinite", "huge", "tiny", "single", "ints", "fortran", "gaps", "zeros"])
+def test_moments(data):
+    r = np.random.default_rng(66)
+    x = r.normal(size=(6, 70, 131))
+    x = {
+        "plain": lambda: x,
+        "offset": lambda: x + 1e6,
+        "alike": lambda: 1 + x * 1e-16,
+        "constant": lambda: np.full(x.shape, 0.1),
+        "nan": lambda: np.where(x > 4, np.nan, x),
+        "infinite": lambda: np.where(x > 4, np.inf, x),
+        "huge": lambda: x * 1e100,
+        "tiny": lambda: x * 1e-200,
+        "single": lambda: x.astype("f4"),
+        "ints": lambda: (x * 9).astype(int),
+        "fortran": lambda: np.asfortranarray(x),
+        "gaps": lambda: x[:, ::2],
+        "zeros": lambda: np.where(x > 0, 0.0, -0.0),
+    }[data]()
+    for y in (x, x[0], x[1, :, :1], x.reshape(-1), x[0, 0, :5]):
+        for axis in range(-1, y.ndim - 1):
+            for f in (stats.skew, stats.kurtosis):
+                check(lambda: (f(y, axis=axis), f(y, axis=axis, bias=False)))
+            check(lambda: (stats.moment(y, 3, axis=axis), stats.moment(y, 5, axis=axis), stats.moment(y, [1, 2, 4], axis=axis), stats.moment(y, 3, axis=axis, center=0.2)))
+            check(lambda: (stats.describe(y, axis=axis)[2:]))
+        check(lambda: (stats.kurtosis(y, axis=None), stats.skew(y, nan_policy="omit"), stats.jarque_bera(y)))
+        check(lambda: stats.normaltest(y) if len(y) > 20 else None)
+
+
+def test_warnings_point_to_the_caller():
+    x = np.random.default_rng(67).normal(size=100)
+    for f in (lambda: signal.welch(x), lambda: signal.csd(x, x), lambda: signal.csd(x, x + 1), lambda: signal.spectrogram(x + 1j), lambda: signal.stft(x), lambda: signal.stft(x + 1j)):
+        seen = []
+        for change in (turbosci.uninstall, turbosci.install):
+            change()
+            with warnings.catch_warnings(record=True) as told:
+                warnings.simplefilter("always")
+                f()
+            seen.append([(str(w.message), w.filename, w.lineno) for w in told])
+        assert seen[0] == seen[1] and seen[0]
+
+
 def _kde(d, n=700, **kwargs):
     r = np.random.default_rng(5)
     return stats.gaussian_kde(r.normal(size=(d, n)), **kwargs)
@@ -756,7 +939,7 @@ def test_own_grid(d):
 def test_own_loops_are_trusted_or_left(monkeypatch):
     """What runs where a compiler made scipy round in another way."""
     monkeypatch.setattr(turbosci._common, "trusted", lambda name, same, *when: False)
-    for module in (turbosci.distance, turbosci.image, turbosci.interpolate, turbosci.signal, turbosci.stats):
+    for module in (turbosci.distance, turbosci.image, turbosci.interpolate, turbosci.segments, turbosci.signal, turbosci.stats):
         monkeypatch.setattr(module, "trusted", lambda name, same, *when: False)
     for metric in turbosci.distance.OWN:
         check(lambda: (distance.pdist(P, metric), distance.cdist(A, B, metric)))
@@ -774,13 +957,13 @@ def test_own_loops_run():
     turbosci._common._trusted.clear()
     for metric in turbosci.distance.OWN:
         distance.pdist(P, metric)
-    signal.sosfilt(SOS, X), signal.lfilter([1, 0.2], [1, -0.5], X)
+    signal.sosfilt(SOS, X), signal.lfilter([1, 0.2], [1, -0.5], X), fft.fft(X[:200, :200])
     KDES["one"](SPOTS[:4000].T), INTERPOLATORS["grid_3"](SPOTS)
     signal.filtfilt([1, 0.2], [1, -0.5], X), signal.sosfiltfilt(SOS, X), signal.resample_poly(X, 3, 2, axis=1), signal.medfilt2d(X, 3)
     stats.rankdata(X, axis=1)
     for name in ("correlate1d", "uniform1d", "extreme1d", "spline", "rank", "footprint", "correlate", "zoom", "affine"):
         WAYS[name](X, "mirror")
-    names = "sections recursion upfirdn ranks density linear medfilt2d spline_filter1d rank_filter correlate zoom_shift geometric_transform".split()
+    names = "sections recursion fourier upfirdn ranks density linear medfilt2d spline_filter1d rank_filter correlate zoom_shift geometric_transform".split()
     names += ["correlate1d correlate", "uniform_filter1d uniform", "min_or_max_filter1d minimum", "min_or_max_filter1d maximum", "min_or_max_filter 0", "min_or_max_filter 1"]
     expected = dict.fromkeys([*turbosci.distance.OWN, *names], True)
     if platform.system() == "Darwin":  # its compiler sums the products in another order
@@ -1216,7 +1399,7 @@ def owned(monkeypatch, f):
     monkeypatch.setattr(scipy.fft._duccfft.basic.pfft, "_original", Transforms())
     silent = [getattr(turbosci._core, name) for name in ("image_erosion", "density", "distances")]
     for name in dir(turbosci._core):
-        if name.startswith(("image_", "line_", "lines_")) and name != "image_loops" or name in ("density", "distances", "linear", "straight"):
+        if name.startswith(("image_", "line_", "lines_", "fourier")) and name != "image_loops" or name in ("density", "distances", "linear", "straight"):
             monkeypatch.setattr(turbosci._core, name, count(getattr(turbosci._core, name)))
     f()
     return sum(done)

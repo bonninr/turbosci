@@ -3,6 +3,7 @@
 // same; `trusted` in _common.py compares both before the first use.
 #include "arrays.h"
 #include "clones.h"
+#include "fourier.h"
 #include "image.h"
 #include "image_loops.h"
 #include "lines.h"
@@ -491,6 +492,8 @@ PYBIND11_MODULE(_core, m) {
   if (turbosci::lent->version < turbo::Api::kVersion) throw py::import_error("turbosci needs a newer turbonum");
   turbosci::add_image(m);
   turbosci::add_filters(m);
+  turbosci::add_fourier(m);
+  turbosci::add_moments(m);
   turbosci::add_lines(m);
   turbosci::add_steps(m);
   turbosci::add_near(m);

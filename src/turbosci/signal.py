@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import functools
+import math
 import os
 
 import numpy as np
@@ -21,6 +22,9 @@ from .spectra import LANES
 # The most terms of a recursion in our own loop.
 MOST_TERMS = 16
 MIN_FFT = 1 << 18
+MIN_OWN_FFT = 1 << 13
+# Numbers worth the comparison before the first use of the transforms.
+WORTH = 1 << 16
 MIN_LINES = 1 << 10
 
 
@@ -235,7 +239,11 @@ class _Fft(Module):
     left over get other last bits at times. Parts of LANES lines keep the
     groups. Arrays with more axes are grouped in another way."""
 
-    def _lines(self, function, input, axis, output, *after):
+    def _lines(self, name, input, axis, output, *after):
+        forward, norm = after[-2:]
+        if input.dtype.char in "dD" and self._own(input, axis, output, forward, _factor(norm, output.shape[axis] if name == "c2r" else input.shape[axis]), 1e250 if output is input else 0.0, name == "c2c" and input.dtype.char == "d"):
+            return
+        function = getattr(self._original, name)
         n, most = input.shape[1 - axis], self.most_workers()
         if self.shares_lines():
             # Every worker gets the same number of whole groups. The groups
@@ -261,7 +269,74 @@ class _Fft(Module):
             function(input, (axis,), *after, output, 1)
 
     def lines(self, name, input, axis, output, *after):
-        self._lines(getattr(self._original, name), input, axis, output, *after)
+        self._lines(name, input, axis, output, *after)
+
+    def _own(self, input, axis, output, forward, factor, limit=0.0, mirrored=False) -> bool:
+        """One axis by our own loops, if they have its length."""
+        if not trusted("fourier", self._own_agree, input.size, WORTH):
+            return False
+        return _core.fourier(input, axis, output, forward, factor, mirrored, limit) is True
+
+    def _own_agree(self):
+        r = np.random.default_rng(0)
+        f = self._original
+        for n in (120, 121, 154, 1000):
+            z = r.normal(size=(2, n)) + 1j * r.normal(size=(2, n))
+            for forward in (True, False):
+                for name, x, after in (("c2c", z, ()), ("r2c", z.real.copy(), ()), ("c2r", z[:, : n // 2 + 1], (n,))):
+                    made = getattr(f, name)(x, (1,), *after, forward, 0, None, 1)
+                    own = np.empty_like(made)
+                    found = _core.fourier(x, 1, own, forward, 1.0)
+                    if found is None and name == "c2c" or found and made.tobytes() != own.tobytes():
+                        return False
+        return True
+
+    def _axis_by_axis(self, name, input, axes, forward, norm, out, length=None):
+        """All of a transform of double precision by our own loops, in scipy's
+        order of the axes; None if it is not for them."""
+        d = input.ndim
+        axes = [axis + d if axis < 0 else axis for axis in axes]
+        if input.dtype.char != ("d" if name == "r2c" else "D") and name + input.dtype.char != "c2cd" or not input.dtype.isnative:
+            return None
+        if input.size < MIN_OWN_FFT or out is not None and out is not input or len(set(axes)) < len(axes) or not all(0 <= axis < d for axis in axes):
+            return None
+        real = name != "c2c" or input.dtype.char == "d"
+        *rest, last = axes
+        shape = list(input.shape)
+        if name == "c2r":
+            shape[last] = length
+        if real and name == "c2c" and rest and d > 2:
+            return None  # to be mirrored about more axes
+        if not all(_core.has_fourier(shape[axis], real and axis == last, d == 1) for axis in axes):
+            return None
+        if not trusted("fourier", self._own_agree, input.size, WORTH):
+            return None
+        factor = _factor(norm, math.prod(shape[axis] for axis in axes))
+        if not real:
+            made, limit = (np.empty(shape, complex), 0.0) if out is None else (out, 1e200)
+            axes = _in_turn(axes, input, made)
+            for axis in axes:
+                if not self._own(input, axis, made, forward, factor, limit):
+                    return None
+                input, factor, limit = made, 1.0, 0.0
+            return made
+        if name == "c2r":
+            if rest:
+                half = np.empty(input.shape, complex)
+                for axis in _in_turn(rest, input, half):
+                    if not self._own(input, axis, half, forward, 1.0):
+                        return None
+                    input = half
+            made = np.empty(shape)
+            return made if self._own(input, last, made, forward, factor) else None
+        whole = name == "c2c"
+        if not whole:
+            shape[last] = shape[last] // 2 + 1
+        made = np.empty(shape, complex)
+        if whole and rest:
+            part = made[: shape[0] // 2 + 1] if last == 0 else made[:, : shape[1] // 2 + 1]
+            return made if self._own(input, last, part, forward, factor) and self._own(part, rest[0], part, forward, 1.0) and _core.fourier_mirror(made, last) else None
+        return made if self._own(input, last, made, forward, factor, 0.0, whole) and all(self._own(made, axis, made, forward, 1.0) for axis in rest) else None
 
     def most_workers(self) -> int:
         return min(threads(), _workers())
@@ -290,6 +365,9 @@ class _Fft(Module):
         return axes if axes in ([0], [1]) or sorted(axes) == [0, 1] and norm == 0 else []
 
     def c2c(self, input, axes, forward, norm, out, workers):
+        made = self._axis_by_axis("c2c", input, axes, forward, norm, out)
+        if made is not None:
+            return made
         found = self._axes(input, axes, norm, workers)
         if len(found) == 2:  # the axis with the shorter step in memory goes first
             found.sort(key=lambda axis: input.strides[axis])
@@ -298,47 +376,74 @@ class _Fft(Module):
         if found:
             made = np.empty(input.shape, np.result_type(input.dtype, "F")) if out is None else out
             for axis in found:
-                self._lines(self._original.c2c, input, axis, made, forward, norm)
+                self._lines("c2c", input, axis, made, forward, norm)
                 input = made
             return made
         return self._original.c2c(input, axes, forward, norm, out, workers)
 
     def r2c(self, input, axes, forward, norm, out, workers):
+        made = self._axis_by_axis("r2c", input, axes, forward, norm, out)
+        if made is not None:
+            return made
         # The last axis first, from real to complex.
         found = self._axes(input, axes, norm, workers)
         if found and out is None:
             shape = list(input.shape)
             shape[found[-1]] = shape[found[-1]] // 2 + 1
             made = np.empty(shape, np.result_type(input.dtype, "F"))
-            self._lines(self._original.r2c, input, found[-1], made, forward, norm)
+            self._lines("r2c", input, found[-1], made, forward, norm)
             for axis in found[:-1]:
-                self._lines(self._original.c2c, made, axis, made, forward, norm)
+                self._lines("c2c", made, axis, made, forward, norm)
             return made
         return self._original.r2c(input, axes, forward, norm, out, workers)
 
     def c2r(self, input, axes, length, forward, norm, out, workers):
+        made = self._axis_by_axis("c2r", input, axes, forward, norm, out, length)
+        if made is not None:
+            return made
         found = self._axes(input, axes, norm, workers)
         if len(found) == 1 and out is None:
             shape = list(input.shape)
             shape[found[0]] = length
             made = np.empty(shape, input.real.dtype)
-            self._lines(self._original.c2r, input, found[0], made, length, forward, norm)
+            self._lines("c2r", input, found[0], made, length, forward, norm)
             return made
         found = self._axes(input, axes, 0, workers)
         if len(found) == 2 and out is None and norm in (0, 1, 2) and input.dtype.kind == "c":
             # From complex to real along the last of them. The factor comes at
             # the very end in either case.
             half = np.empty_like(input)
-            self._lines(self._original.c2c, input, found[0], half, forward, 0)
+            self._lines("c2c", input, found[0], half, forward, 0)
             shape = list(input.shape)
             shape[found[1]] = length
             made = np.empty(shape, input.real.dtype)
-            self._lines(self._original.c2r, half, found[1], made, length, forward, 0)
+            self._lines("c2r", half, found[1], made, length, forward, 0)
             if norm:
                 count = np.longdouble(made.size)
                 made *= made.dtype.type(1 / (count if norm == 2 else np.sqrt(count)))
             return made
         return self._original.c2r(input, axes, length, forward, norm, out, workers)
+
+
+def _factor(norm, count) -> float:
+    if norm not in (1, 2):
+        return 1.0
+    return float(1 / (np.longdouble(count) if norm == 2 else np.sqrt(np.longdouble(count))))
+
+
+def _in_turn(axes, input, output):
+    """The order in which scipy takes the axes of complex numbers: one with
+    the numbers next to each other first."""
+    axes, step = list(axes), input.itemsize
+    if len(axes) > 1 and output is not input:
+        if input.strides[axes[0]] != step and output.strides[axes[0]] == step:
+            axes[0], axes[-1] = axes[-1], axes[0]
+        else:
+            for k in range(1, len(axes)):
+                if input.strides[axes[k]] == step:
+                    axes[0], axes[k] = axes[k], axes[0]
+                    break
+    return axes
 
 
 @functools.cache

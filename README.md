@@ -18,7 +18,9 @@ Status: draft. Tested on Linux x64 with Python 3.13 and scipy 1.18. Needs turbon
 - **Distances**: `cdist` and `pdist` with the metrics in `turbosci.METRICS`.
 - **Neighbours**: `KDTree.query` and `query_ball_point`, in the plane and in space from a grid of cells, elsewhere on all cores when `workers` is not given.
 - **Signals**: `lfilter`, `filtfilt`, `sosfilt`, `sosfiltfilt`, `upfirdn`, `resample_poly` and `decimate` over channels; `medfilt`, `medfilt2d` and `savgol_filter`.
-- **Fourier transforms**: `fft`, `ifft`, `rfft`, `irfft`, `hfft` and `ihfft` of matrices, `fft2` and `rfft2`, `hilbert` and `fftconvolve`.
+- **Fourier transforms**: `fft`, `ifft`, `rfft`, `irfft`, `hfft`, `ihfft` and their versions over several axes, of single long signals, a few channels or many, `hilbert` and `fftconvolve`.
+- **Spectra**: `welch`, `csd`, `coherence`, `spectrogram`, `stft` and `ShortTimeFFT` of real signals.
+- **Moments**: `skew`, `kurtosis` and `moment` along an axis.
 - **Statistics**: `rankdata`, `mannwhitneyu`, `wilcoxon` and `kruskal` over rows; `gaussian_kde`, its logarithm in one and two dimensions.
 - **Interpolators**: linear `interp1d`, `NearestNDInterpolator`, and linear `RegularGridInterpolator` from three dimensions on.
 
@@ -105,7 +107,7 @@ The parts:
 
 - **Special functions**: `exp`, `log`, `sin` and `cos` are computed with some 60 bits and taken where their rounding is beyond doubt; elsewhere the C library answers. Numbers outside of the usual range go to scipy's loop.
 - **Neighbours**: points and queries are sorted by cells. A query goes to scipy's tree where a rounding could decide which points it returns, or in what order.
-- **Fourier transforms**: lines are shared in multiples of 16, which keeps the groups that share a vector register. `fftconvolve`, `hilbert` and `irfft` take a few hundred rows at a time through all of their steps, so that spectra stay in the cache.
+- **Fourier transforms**: in double precision, lengths with no factor above 11 (5 for some real ones) have loops here that work on two or four lines at once; a line of more than 10,000 numbers is worked on as a table, whose rows and columns are shared among the threads. Everything else goes to scipy, with the lines shared in multiples of 16, which keeps the groups that share a vector register. `fftconvolve`, `hilbert` and `irfft` take a few hundred rows at a time through all of their steps, so that spectra stay in the cache.
 - **Rank tests**: sums of ranks are whole or half numbers, exact in any order.
 - **Filters along one axis** are split along another, so running sums start where scipy starts them.
 - **Filters with a footprint** take the rows around a part that it reaches; `wrap` borders run in one piece.

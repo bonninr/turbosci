@@ -267,8 +267,9 @@ On some platforms scipy's own code does more of the work, on threads where it ca
 | ARM64 | cosine and sine transforms over several axes, pairs of points of two trees, distances with a `sampling` |
 | x86-64 with AVX-512 | moments |
 | macOS | filters without feedback of one line |
+| macOS on Intel | `RBFInterpolator` with `neighbors` |
 
-On macOS scipy takes its matrix products from the BLAS of the system, whose last bits depend on where the numbers lie in memory. On Intel processors scipy's own radial functions, `pearsonr`, `linregress`, `f_oneway` and steps of ODE solvers change in their last digits from call to call; those of turbosci do so in the same way.
+On macOS scipy takes its matrix products from the BLAS of the system, whose last bits depend on where the numbers lie in memory. On Intel processors scipy's own `pearsonr`, `linregress`, `f_oneway`, `make_smoothing_spline` without `lam` and steps of ODE solvers change in their last digits from call to call, and `RBFInterpolator` by more where its system is nearly singular; those of turbosci do so in the same way.
 
 ## Test
 

@@ -16,6 +16,8 @@ import scipy.special as special
 import scipy.stats as stats
 from test_parity import _clean, check  # noqa: F401
 
+from turbosci.interpolate import UNSTEADY
+
 rng = np.random.default_rng(0)
 FORMS = "csr", "csc", "coo"
 
@@ -197,6 +199,8 @@ def test_meshes(kind, d):
 
 @pytest.mark.parametrize("kernel", ["linear", "thin_plate_spline", "cubic", "quintic", "multiquadric", "inverse_multiquadric", "inverse_quadratic", "gaussian"])
 def test_radial_functions(kernel):
+    if UNSTEADY:
+        pytest.skip("scipy does the work, and differs from itself")
     for d, sides in ((1, ()), (2, ()), (2, (3,)), (3, (1,)), (4, ())):
         points, places = rng.random((90, d)) * 3, rng.random((60, d)) * 3
         places[5:9] = places[4]

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import math
+import platform
 
 import numpy as np
 import scipy.interpolate
@@ -272,6 +273,11 @@ def _nearby(self, x):
     return made.view(self.d_dtype).reshape((len(x), *self.d_shape))
 
 
+# Apple's BLAS solves nearly singular systems in another way at each place in
+# memory: on Intel processors two calls of scipy may lie far apart.
+UNSTEADY = (platform.system(), platform.machine()) == ("Darwin", "x86_64")
+
+
 def _radial(original):
     def agrees(kernel):
         r = np.random.default_rng(0)
@@ -285,7 +291,7 @@ def _radial(original):
 
     def wrapper(self, x):
         if self.neighbors is not None and type(x) is np.ndarray and x.dtype == np.float64 and x.ndim == 2 and len(x) >= 16 and x.shape[1] == self.y.shape[1] <= 3 and type(self.y) is np.ndarray:
-            if self.kernel in _KERNELS and np.isfinite(x).all() and trusted(f"radial {self.kernel}", lambda: agrees(self.kernel)):
+            if self.kernel in _KERNELS and not UNSTEADY and np.isfinite(x).all() and trusted(f"radial {self.kernel}", lambda: agrees(self.kernel)):
                 found = _nearby(self, np.ascontiguousarray(x))
                 if found is not None:
                     return found

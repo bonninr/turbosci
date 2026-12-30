@@ -85,10 +85,9 @@ AVX512 = any(_FEATURES.get(name) for name in ("AVX512_SKX", "X86_V4"))
 OPEN = {"moments", "transforms 2", "transforms 3"} if AVX512 else set()
 # Apple's BLAS rounds by the places of the numbers in memory: on Intel processors
 # scipy's own results of these tests change from call to call.
-VARYING = ("test_radial_functions", "test_pearson", "test_lines_of_numbers", "test_steps_of_solvers")
+VARYING = ("test_pearson", "test_lines_of_numbers", "test_steps_of_solvers", "test_smoothing_spline")
 if (platform.system(), platform.machine()) == ("Darwin", "x86_64"):
     OPEN |= {"correlation", "cosine", "transforms 2", "transforms 3"}
-    OPEN |= {f"radial {name}" for name in ("linear", "thin_plate_spline", "cubic", "quintic", "multiquadric", "inverse_multiquadric", "inverse_quadratic", "gaussian")}
 
 
 @pytest.fixture(autouse=True)

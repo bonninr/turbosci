@@ -83,6 +83,12 @@ OURS = platform.machine() in ("x86_64", "AMD64") and sys.platform != "win32"
 _FEATURES = _multiarray_umath.__cpu_features__
 AVX512 = any(_FEATURES.get(name) for name in ("AVX512_SKX", "X86_V4"))
 OPEN = {"moments", "transforms 2", "transforms 3"} if AVX512 else set()
+# Apple's BLAS rounds by the places of the numbers in memory: on Intel processors
+# scipy's own results of these tests change from call to call.
+VARYING = ("test_radial_functions", "test_pearson", "test_lines_of_numbers", "test_steps_of_solvers")
+if (platform.system(), platform.machine()) == ("Darwin", "x86_64"):
+    OPEN |= {"correlation", "cosine", "transforms 2", "transforms 3"}
+    OPEN |= {f"radial {name}" for name in ("linear", "thin_plate_spline", "cubic", "quintic", "multiquadric", "inverse_multiquadric", "inverse_quadratic", "gaussian")}
 
 
 @pytest.fixture(autouse=True)
@@ -131,6 +137,11 @@ def bits(x):
     return x.tobytes()
 
 
+def varies():
+    test = os.environ.get("PYTEST_CURRENT_TEST", "")
+    return NAN_IS_OPEN and any(f"::{name}[" in test for name in VARYING)
+
+
 def check(f):
     turbosci.uninstall()
     expected = outcome(f)
@@ -141,9 +152,11 @@ def check(f):
     for x, y in zip(*(r if isinstance(r, tuple) else (r,) for r in (expected[0], found[0])), strict=True):
         if isinstance(x, np.ndarray) and x.dtype != object:
             assert x.dtype == y.dtype and x.shape == y.shape
-            alike = bits(x) == bits(y)  # compared here: pytest would take minutes to show how they differ
+            alike = np.allclose(x, y, 1e-6, 1e-9, equal_nan=True) if varies() else bits(x) == bits(y)  # compared here: pytest would take minutes to show how they differ
             assert alike, f"{np.sum((x != y) & ((x == x) | (y == y)))} of {x.size} values differ, or else the bits of zeros or NaN"
             assert layout(x) == layout(y)
+        elif isinstance(x, (float, np.floating)) and varies():
+            assert type(x) is type(y) and np.isclose(x, y, 1e-6, 1e-9, equal_nan=True)
         else:
             assert repr(x) == repr(y)
 

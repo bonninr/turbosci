@@ -15,6 +15,7 @@ import scipy.signal._peak_finding as _peak_finding
 import scipy.signal._signaltools as _signaltools
 import scipy.signal._upfirdn as _upfirdn
 from turbonum import split, threads
+from turbonum.kernels import steady_products
 
 from . import _core, spectra
 from ._common import MIN_ITEMS, X86, Module, filled, in_order, other_axis, patch, plain, put, rows, spread, spread_onto, trusted
@@ -571,7 +572,7 @@ def _straight(b, a, x):
     if b.ndim != 1 or a.shape != (1,) or not 1 < b.size <= MOST_WEIGHTS or not all(v.dtype.kind in "biufc" and v.dtype.isnative and v.dtype.itemsize <= 16 for v in (b, a, x)):
         return None
     kind = np.result_type(b, a, x)
-    if kind.char not in "fdFD" or not a[0]:
+    if kind.char not in "fdFD" or not a[0] or not steady_products():
         return None
     b, x = np.array(b, dtype=kind), np.asarray(x, dtype=kind)
     b /= a.astype(kind)[0]

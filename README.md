@@ -2,7 +2,7 @@
 
 [![Wheels](https://github.com/bonninr/turbosci/actions/workflows/wheels.yml/badge.svg)](https://github.com/bonninr/turbosci/actions/workflows/wheels.yml) [![Release](https://img.shields.io/github/v/release/bonninr/turbosci)](https://github.com/bonninr/turbosci/releases) [![BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue)](LICENSE)
 
-turbosci runs scipy on all cores. Programs stay as they are, and results are the same bit for bit.
+turbosci runs scipy on all cores. Programs stay as they are, and results are the same bit for bit; for macOS see [Processors](#processors).
 
 | Measured on 12 cores | Against scipy |
 |---|---|

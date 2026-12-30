@@ -17,7 +17,7 @@ import scipy.signal._upfirdn as _upfirdn
 from turbonum import split, threads
 
 from . import _core, spectra
-from ._common import MIN_ITEMS, Module, filled, in_order, other_axis, patch, plain, put, rows, spread, spread_onto, trusted
+from ._common import MIN_ITEMS, X86, Module, filled, in_order, other_axis, patch, plain, put, rows, spread, spread_onto, trusted
 from .spectra import LANES
 
 # The most terms of a recursion in our own loop.
@@ -705,7 +705,7 @@ def _cosines(original):
         return True
 
     def wrapper(x, type=2, s=None, axes=None, norm=None, overwrite_x=False, workers=None, orthogonalize=None):
-        if workers is None and plain(x) and x.dtype.char in "fd" and x.ndim > 1 and x.size >= MIN_COSINES and _fft_helper.get_workers() == 1 and not split.in_worker():
+        if X86 and workers is None and plain(x) and x.dtype.char in "fd" and x.ndim > 1 and x.size >= MIN_COSINES and _fft_helper.get_workers() == 1 and not split.in_worker():
             most = min(threads(), _workers(), x.size // MIN_COSINES * 2)
             if most > 1 and trusted(f"{original.__name__} {_workers()}", agrees, x.size, WORTH):
                 try:

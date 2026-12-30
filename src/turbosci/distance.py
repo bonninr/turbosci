@@ -11,7 +11,7 @@ import scipy.spatial.distance as _distance
 from turbonum import split, threads
 
 from . import _core
-from ._common import patch, plain, trusted, undo
+from ._common import X86, patch, plain, trusted, undo
 
 # Metrics that look at one pair of rows at a time and take no parameter that
 # scipy would work out from all rows.
@@ -212,6 +212,8 @@ def _counted(a, b, r, cumulative):
 
 
 def _pairs_agree() -> bool:
+    if not X86:
+        return False
     r = np.random.default_rng(0)
     for d in (2, 3, 5):
         x, y = r.random((500, d)), r.integers(0, 6, (300, d)) / 5

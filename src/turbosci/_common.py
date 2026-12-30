@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import functools
+import platform
 import threading
 
 import numpy as np
@@ -9,6 +10,9 @@ from turbonum import split, threads
 
 from . import _core
 
+# Elsewhere compilers may round a * b + c once in one loop of scipy and twice in
+# another, so that a sample says little about other shapes.
+X86 = platform.machine().lower() in ("x86_64", "amd64")
 # Items worth a thread.
 MIN_ITEMS = 1 << 16
 # Items of a block that stays in the cache of one core.

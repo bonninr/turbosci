@@ -1,6 +1,7 @@
 // Rows given to columns at the lowest cost: the shortest augmenting paths of
 // scipy's linear_sum_assignment (Crouse's algorithm), each step over all the
 // columns side by side. Of columns equally near it takes the same one.
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -15,6 +16,7 @@ namespace {
 
 constexpr double kFar = std::numeric_limits<double>::infinity();
 constexpr i64 kWide = 4;
+#if defined(__GNUC__)
 typedef double Four __attribute__((vector_size(32)));
 typedef i64 Marks __attribute__((vector_size(32)));
 
@@ -55,6 +57,23 @@ TURBO_CLONES i64 equal(const double* near, double low, i64 n, i64* found) {
   }
   return count;
 }
+#else
+double nearer(const double* cost, const double* v, double low, double u, i64 row, i64 n, double* near, i64* way) {
+  double least = kFar;
+  for (i64 j = 0; j < n; ++j) {
+    const double other = low + cost[j] - u - v[j];
+    if (other < near[j]) near[j] = other, way[j] = row;
+    least = std::min(least, near[j]);
+  }
+  return least;
+}
+i64 equal(const double* near, double low, i64 n, i64* found) {
+  i64 count = 0;
+  for (i64 j = 0; j < n; ++j)
+    if (near[j] == low) found[count++] = j;
+  return count;
+}
+#endif
 
 // column[i] for each of nr <= nc rows. False if left undone.
 bool assign(const py::array& cost, py::array& column) {

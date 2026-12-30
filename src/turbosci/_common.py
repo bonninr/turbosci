@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import functools
 import platform
+import sys
 import threading
 
 import numpy as np
@@ -135,6 +136,9 @@ def in_order(x) -> bool:
 
 # Whether a comparison waits until it pays; tests have it at once.
 PATIENT = True
+# Never ours on Windows, whose compiler takes other powers and logarithms into
+# vectors: too rare a difference for a comparison to find.
+_LEFT = {"moments", "least squares", "studentized True", "studentized False"} if sys.platform == "win32" else set()
 _trusted: dict[str, bool] = {}
 _seen: dict[str, int] = {}
 
@@ -146,6 +150,8 @@ def trusted(name, same, size=0, least=0) -> bool:
 
     That takes a while, so it waits until calls with `least` items have been
     seen, `size` of them in this one: scipy does the work until then."""
+    if name in _LEFT:
+        return False
     known = _trusted.get(name)
     if known is None:
         if least and PATIENT:

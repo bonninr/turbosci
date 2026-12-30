@@ -75,6 +75,9 @@ LEAST = {
 }
 
 
+# Where the loops of our own are to run. Some need what the compiler for Windows
+# lacks, and scipy does the work of those there.
+OURS = platform.machine() in ("x86_64", "AMD64") and sys.platform != "win32"
 # With AVX-512 numpy takes powers from another library, and BLAS has other loops:
 # scipy does the work where their last bits are not those of ours.
 _FEATURES = _multiarray_umath.__cpu_features__
@@ -91,7 +94,7 @@ def _clean(monkeypatch):
     yield
     turbosci.uninstall()
     turbosci.set_threads(0)
-    if platform.machine() in ("x86_64", "AMD64"):  # else scipy does the work, and the tests show nothing
+    if OURS:  # else scipy does the work, and the tests show nothing
         known = turbosci._common._trusted
         # "... True" and "... False" are two ways of rounding: one of them has to agree.
         other = {name: name.replace(" True", " False") if " True" in name else name.replace(" False", " True") for name in known}
@@ -941,7 +944,7 @@ def test_weights_of_zero(weights):
         check(lambda: ndi.correlate(x.astype(kind), np.array(weights, float)[None]))
 
 
-@pytest.mark.skipif(AVX512, reason="numpy takes powers from another library")
+@pytest.mark.skipif(AVX512 or not OURS, reason="numpy takes powers from another library")
 def test_powers_near_the_middle_of_two_numbers():
     """Cubes and fourth powers of numbers with few digits, of whole ones and of
     all sizes: exact, or close to where rounding turns."""
@@ -1435,7 +1438,7 @@ def test_own_loops_are_trusted_or_left(monkeypatch):
         check(lambda: FILTERS[name](X, "mirror"))
 
 
-@pytest.mark.skipif(platform.machine() not in ("x86_64", "AMD64"), reason="compilers for other processors may fuse a * b + c")
+@pytest.mark.skipif(not OURS, reason="compilers for other processors may fuse a * b + c, and Windows lacks some loops")
 def test_own_loops_run():
     turbosci.install()
     turbosci._common._trusted.clear()

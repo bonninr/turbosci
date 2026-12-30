@@ -3,13 +3,33 @@ requires = ["scikit-build-core>=0.10", "pybind11>=2.13", "numpy>=2.0"]
 build-backend = "scikit_build_core.build"
 
 [project]
-license-files = ["NOTICE"]
 name = "turbosci"
 version = "0.1.0"
 description = "Runs scipy on all cores, with the same results"
+license = "BSD-3-Clause"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{name = "The turbosci developers"}]
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["scipy>=1.18,<1.19", "turbonum>=0.2.0"]
+dependencies = ["scipy>=1.18,<1.19", "turbonum>=0.1.0"]
+keywords = ["scipy", "performance", "simd", "multithreading"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Scientific/Engineering",
+]
+
+[project.urls]
+Homepage = "https://github.com/bonninr/turbosci"
+Issues = "https://github.com/bonninr/turbosci/issues"
 
 [project.optional-dependencies]
 test = ["pytest"]

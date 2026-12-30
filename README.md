@@ -1,13 +1,35 @@
 # turbosci
 
-Runs scipy on all cores. Programs stay as they are, and results are the same bit for bit.
+[![Wheels](https://github.com/bonninr/turbosci/actions/workflows/wheels.yml/badge.svg)](https://github.com/bonninr/turbosci/actions/workflows/wheels.yml) [![Release](https://img.shields.io/github/v/release/bonninr/turbosci)](https://github.com/bonninr/turbosci/releases) [![BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue)](LICENSE)
+
+turbosci runs scipy on all cores. Programs stay as they are, and results are the same bit for bit.
+
+| Measured on 12 cores | Against scipy |
+|---|---|
+| 33 whole programs, geometric mean | **4.54x** |
+| 58 single functions, geometric mean | **26.65x** |
+
+Conditions and every single figure are under [Speed](#speed).
+
+## Install
+
+```
+pip install --find-links https://github.com/bonninr/turbosci/releases/expanded_assets/v0.1.0 \
+    --find-links https://github.com/bonninr/turbonum/releases/expanded_assets/v0.1.0 \
+    turbosci==0.1.0 turbonum==0.1.0
+```
+
+Wheels for Python 3.12 to 3.15 on Linux (x86-64, ARM64), Windows (x86-64, ARM64) and macOS (Intel, Apple silicon). Needs scipy 1.18 and [turbonum](https://github.com/bonninr/turbonum). From source, with a C++20 compiler: `pip install git+https://github.com/bonninr/turbosci`, after the same for turbonum.
+
+## Use
 
 ```python
 import turbosci
 turbosci.install()
-```
 
-Status: draft. Tested on Linux x64 with Python 3.13 and scipy 1.18. Needs turbonum 0.2.0 or later, and a C++20 compiler to build.
+import turbonum
+turbonum.install()  # numpy as well; the programs below were timed with both
+```
 
 ## What is faster
 
@@ -38,7 +60,12 @@ Status: draft. Tested on Linux x64 with Python 3.13 and scipy 1.18. Needs turbon
 - **Interpolators**: linear `interp1d`, `NearestNDInterpolator`, linear `RegularGridInterpolator` from three dimensions on, and `RBFInterpolator` with `neighbors`.
 - **Splines**: `make_smoothing_spline`.
 
+## Speed
+
 Speed-up over scipy 1.18.1 on an AMD Ryzen 9 5900X (12 cores, 24 threads, AVX2), milliseconds, median of 3 rounds of the cases in `bench/bench.py`:
+
+<details>
+<summary>All 58 cases</summary>
 
 | Case | scipy | turbosci | Faster |
 |---|---|---|---|
@@ -102,7 +129,12 @@ Speed-up over scipy 1.18.1 on an AMD Ryzen 9 5900X (12 cores, 24 threads, AVX2),
 | fftconvolve, images | 66.10 | 13.80 | 4.79x |
 | geometric mean of 58 cases | | | **26.65x** |
 
+</details>
+
 All 33 programs of `bench/programs.py`, on an AMD Ryzen 9 3900X (12 cores, 24 threads, AVX2) with Linux, with turbonum installed as well, median of 3 rounds; the results of both are compared bit for bit:
+
+<details>
+<summary>All 33 programs</summary>
 
 | Program | scipy ms | turbosci ms | Faster |
 |---|---|---|---|
@@ -141,7 +173,12 @@ All 33 programs of `bench/programs.py`, on an AMD Ryzen 9 3900X (12 cores, 24 th
 | matrices | 116.2 | 116.7 | 1.00x |
 | geometric mean | | | **4.54x** |
 
+</details>
+
 Eleven of them on the processor of the first table, with an earlier version, over made-up data of a realistic size, with turbonum installed as well: the median of 5 rounds, and one run in a new process (`python bench/programs.py --rounds 5`, and with `--first`):
+
+<details>
+<summary>Eleven programs, with the first run</summary>
 
 | Program | scipy ms | turbosci ms | Faster | First run |
 |---|---|---|---|---|
@@ -157,6 +194,8 @@ Eleven of them on the processor of the first table, with an earlier version, ove
 | hierarchical clusters | 67.5 | 27.0 | 2.50x | 2.51x |
 | ECG: filters, beats, spectrum | 53.5 | 23.6 | 2.26x | 3.31x |
 | geometric mean | | | **8.35x** | **6.14x** |
+
+</details>
 
 The machine of this table runs slower for some 50 ms after work on all cores, plain Python as well. The ECG program takes 10 ms to 34 ms there: between 1.6x and 5.3x from process to process.
 
@@ -215,15 +254,15 @@ turbosci uses private parts of scipy (`ndimage._nd_image`, `fft._duccfft`, `stat
 | x86-64 with AVX2 | AVX2, chosen when the module loads | tested |
 | x86-64 with SSE4.2 | SSE4, chosen when the module loads; not on Windows | tested |
 | x86-64 | SSE2 | tested |
-| ARM64 | NEON | written, untested |
-| ARM64 | NEON for the special functions, with `TURBOSCI_SIMD=neon` | written, untested, off by default |
+| ARM64 | NEON | results tested, speed not measured |
+| ARM64 | NEON for the special functions, with `TURBOSCI_SIMD=neon` | experimental, off by default |
 
 `TURBOSCI_SIMD=basic` keeps to the loops for SSE2. `CMakePresets.json` has builds for one processor: `sse4`, `pi5`, `pi4` and `pi3`. `TURBO_THREADS` sets the number of threads.
 
 ## Test
 
 ```
-pip install <path to turbonum> .[test]
+pip install git+https://github.com/bonninr/turbonum .[test]
 python -m pytest
 ```
 
@@ -231,3 +270,11 @@ python -m pytest
 
 - `convolve2d` and Fourier transforms of arrays with more than two axes.
 - Moments and t-tests over rows with `axis`.
+
+Same family: [turbopan](https://github.com/bonninr/turbopan) for pandas, [turbonum](https://github.com/bonninr/turbonum) for numpy, [turbosk](https://github.com/bonninr/turbosk) for scikit-learn.
+
+## Licence
+
+BSD 3-Clause, the licence of scipy itself: see `LICENSE`. `NOTICE` names the works whose formulas and order of operations the code follows, with their licences.
+
+turbosci is an independent project, not affiliated with or endorsed by the scipy project.

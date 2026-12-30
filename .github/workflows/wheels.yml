@@ -3,12 +3,13 @@ name: Wheels
 on:
   pull_request:
   push:
+    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
     inputs:
-      python:
-        description: Python versions to build for (cp313, or cp3* for all)
-        default: cp313
+      pythons:
+        description: Python versions to build for, as a JSON list
+        default: '["cp313"]'
       platforms:
         description: Platforms to build for, as a JSON list; all if empty
         default: ""
@@ -22,13 +23,15 @@ permissions:
 
 jobs:
   wheels:
-    name: ${{ matrix.platform }}
+    name: ${{ matrix.platform }} ${{ matrix.python }}
     runs-on: ${{ fromJSON('{"manylinux_x86_64":"ubuntu-24.04", "manylinux_aarch64":"ubuntu-24.04-arm", "win_amd64":"windows-2022", "win_arm64":"windows-11-arm", "macosx_arm64":"macos-15", "macosx_x86_64":"macos-15-intel"}')[matrix.platform] }}
-    timeout-minutes: 60
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
         platform: ${{ fromJSON(inputs.platforms || '["manylinux_x86_64", "manylinux_aarch64", "win_amd64", "win_arm64", "macosx_arm64", "macosx_x86_64"]') }}
+        # A release gets all versions, everything else one.
+        python: ${{ fromJSON(startsWith(github.ref, 'refs/tags/') && '["cp312", "cp313", "cp314", "cp315"]' || inputs.pythons || '["cp313"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,8 +39,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.repository_owner }}/turbonum
-          # Only needed while that repository is private: a key that may read it.
-          ssh-key: ${{ secrets.TURBONUM_KEY }}
           path: .turbonum
           persist-credentials: false
       # scipy and the C library pick their loops by processor, and the runners differ.
@@ -45,11 +46,10 @@ jobs:
         run: lscpu | grep "Model name"; if grep -q avx512f /proc/cpuinfo; then echo "avx512f"; else echo "without avx512f"; fi
       - uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
         env:
-          # A pull request gets one Python, a release all of them.
-          CIBW_BUILD: ${{ github.event_name == 'pull_request' && 'cp313' || inputs.python || 'cp3*' }}-${{ matrix.platform }}
+          CIBW_BUILD: ${{ matrix.python }}-${{ matrix.platform }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: wheels-${{ matrix.platform }}
+          name: wheels-${{ matrix.platform }}-${{ matrix.python }}
           path: wheelhouse/*.whl
           if-no-files-found: error
 

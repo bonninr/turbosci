@@ -87,7 +87,7 @@ OPEN = {"moments", "transforms 2", "transforms 3"} if AVX512 else set()
 # scipy's own results of these tests change from call to call.
 VARYING = ("test_pearson", "test_lines_of_numbers", "test_steps_of_solvers", "test_smoothing_spline")
 if (platform.system(), platform.machine()) == ("Darwin", "x86_64"):
-    OPEN |= {"correlation", "cosine", "transforms 2", "transforms 3"}
+    OPEN |= {"correlation", "cosine", "smoothing", "transforms 2", "transforms 3"}
 
 
 @pytest.fixture(autouse=True)

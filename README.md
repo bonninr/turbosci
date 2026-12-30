@@ -259,6 +259,14 @@ turbosci uses private parts of scipy (`ndimage._nd_image`, `fft._duccfft`, `stat
 
 `TURBOSCI_SIMD=basic` keeps to the loops for SSE2. `CMakePresets.json` has builds for one processor: `sse4`, `pi5`, `pi4` and `pi3`. `TURBO_THREADS` sets the number of threads.
 
+On some platforms scipy's own code does more of the work, on threads where it can. The figures above are from Linux on x86-64.
+
+| Platform | Computed by scipy |
+|---|---|
+| Windows | special functions, Fourier transforms, spectra and convolutions by them, moments, least squares, studentized range, `bootstrap` draws |
+| ARM64 | cosine and sine transforms over several axes, pairs of points of two trees, distances with a `sampling` |
+| x86-64 with AVX-512 | moments |
+
 ## Test
 
 ```

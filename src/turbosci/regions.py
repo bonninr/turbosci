@@ -8,7 +8,7 @@ import scipy.ndimage._measurements as _measurements
 import scipy.ndimage._morphology as _morphology
 
 from . import _core
-from ._common import patch, plain, trusted
+from ._common import X86, patch, plain, trusted
 
 # Points for our own loops, and those worth the comparison before the first use.
 MIN_POINTS = 1 << 10
@@ -157,7 +157,7 @@ def _distances(original):
                 scale = [float(sampling)] * (x.ndim if x is not None else 1)
             elif type(sampling) in (tuple, list) and all(type(s) in (int, float) for s in sampling):
                 scale = [float(s) for s in sampling]
-            if x is not None and (scale is None or type(scale) is list and len(scale) == x.ndim and all(1e-50 < s < 1e50 for s in scale)):
+            if x is not None and (scale is None or type(scale) is list and len(scale) == x.ndim and all(1e-50 < s < 1e50 for s in scale)) and (X86 or scale is None):
                 if trusted("distances", agrees, x.size, WORTH):
                     found = own(x, scale, return_distances, return_indices)
                     if found is not None:

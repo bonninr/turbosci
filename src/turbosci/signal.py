@@ -119,7 +119,7 @@ def _channels(original):
             found = _filter(name, args[:before], x, axis)
             if found is not None:
                 return found
-        other = other_axis(x, axis)
+        other = other_axis(x, axis) if x.flags.c_contiguous else None  # else scipy lays the result out in another way
         if other is not None:
             axis %= x.ndim
             found = rows(lambda part: original(*args[:before], part, axis=axis), x, other, least)
